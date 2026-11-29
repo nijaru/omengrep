@@ -154,9 +154,8 @@ fn get_query_for_language(lang: &str) -> Option<&'static str> {
             (struct_declaration) @class
             "#
         }
-        "yaml" => return None, // fallback_head — too many tiny blocks from tree-sitter
+        "yaml" | "json" => return None, // Prefer passages over many tiny syntax nodes.
         "toml" => "(table) @item",
-        "json" => return None, // fallback_head — JSON isn't semantically searchable
         "html" => {
             r#"
             (element) @element

@@ -1,371 +1,196 @@
-use std::sync::LazyLock;
+//! Bounded text passages with coordinates in the original source.
 
-use regex::Regex;
+use std::ops::Range;
+use std::path::Path;
 
 use crate::types::Block;
 
 /// File extensions treated as text/documentation.
-pub const TEXT_EXTENSIONS: &[&str] = &[".md", ".mdx", ".markdown", ".txt", ".rst"];
+pub const TEXT_EXTENSIONS: &[&str] = &[".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc"];
 
-// Chunking parameters
-const CHUNK_SIZE: usize = 400; // ~400 tokens target
-const CHUNK_OVERLAP: usize = 50; // ~50 tokens overlap
-const MIN_CHUNK_SIZE: usize = 30; // minimum tokens for a chunk
+const MAX_PASSAGE_BYTES: usize = 1600;
+const MAX_HEADING_BYTES: usize = 160;
 
-/// Sentence boundary: split after `.` `!` `?` followed by whitespace.
-static SENTENCE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+").unwrap());
-
-/// Fenced code block opener/closer.
-static FENCE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(`{3,}|~{3,})(\w+)?").unwrap());
-
-/// Markdown header line.
-static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+)$").unwrap());
-
-/// Extract blocks from a text/documentation file.
-pub fn extract_text_blocks(file_path: &str, content: &str) -> Vec<Block> {
-    let ext = std::path::Path::new(file_path)
+pub fn extract_text_blocks(file: &str, source: &str) -> Vec<Block> {
+    let ext = Path::new(file)
         .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{}", e.to_lowercase()))
+        .and_then(|ext| ext.to_str())
         .unwrap_or_default();
-
-    if matches!(ext.as_str(), ".md" | ".mdx" | ".markdown") {
-        extract_markdown_blocks(file_path, content)
+    if matches!(ext.to_ascii_lowercase().as_str(), "md" | "mdx" | "markdown") {
+        markdown_passages(file, source)
     } else {
-        extract_plain_text_blocks(file_path, content)
+        plain_passages(file, source, "text")
     }
 }
 
-fn estimate_tokens(text: &str) -> usize {
-    (text.len() / 4).max(1)
+pub(super) fn fallback_passages(file: &str, source: &str) -> Vec<Block> {
+    plain_passages(file, source, "file")
 }
 
-fn split_text_recursive(text: &str, chunk_size: usize) -> Vec<String> {
-    let separators: Vec<Option<&str>> = vec![Some("\n\n"), Some("\n"), None, Some(" ")];
-    split_with_separators(text, chunk_size, &separators)
+fn plain_passages(file: &str, source: &str, kind: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    append_passages(
+        &mut blocks,
+        file,
+        source,
+        0..source.len(),
+        0,
+        filename(file),
+        kind,
+    );
+    blocks
 }
 
-fn split_with_separators(
-    text: &str,
-    chunk_size: usize,
-    separators: &[Option<&str>],
-) -> Vec<String> {
-    if estimate_tokens(text) <= chunk_size {
-        return if text.trim().is_empty() {
-            vec![]
-        } else {
-            vec![text.to_string()]
-        };
-    }
-
-    for (i, sep) in separators.iter().enumerate() {
-        let (parts, joiner) = match sep {
-            None => {
-                // Sentence splitting: split after sentence-ending punctuation
-                let parts: Vec<&str> = SENTENCE_RE
-                    .split(text)
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                if parts.len() <= 1 {
-                    continue;
-                }
-                (parts, " ")
-            }
-            Some(s) => {
-                if !text.contains(s) {
-                    continue;
-                }
-                (text.split(s).collect::<Vec<_>>(), *s)
-            }
-        };
-
-        let mut chunks = Vec::new();
-        let mut current = String::new();
-
-        for part in &parts {
-            let candidate = if current.is_empty() {
-                part.to_string()
-            } else {
-                format!("{current}{joiner}{part}")
-            };
-
-            if estimate_tokens(&candidate) <= chunk_size {
-                current = candidate;
-            } else {
-                if !current.is_empty() {
-                    chunks.push(current);
-                }
-                if estimate_tokens(part) > chunk_size && i + 1 < separators.len() {
-                    chunks.extend(split_with_separators(
-                        part,
-                        chunk_size,
-                        &separators[i + 1..],
-                    ));
-                    current = String::new();
-                } else {
-                    current = part.to_string();
-                }
-            }
-        }
-
-        if !current.is_empty() {
-            chunks.push(current);
-        }
-
-        if !chunks.is_empty() {
-            return chunks;
-        }
-    }
-
-    // Fallback: hard split by words
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut chunks = Vec::new();
-    let mut current_words = Vec::new();
-
-    for word in words {
-        current_words.push(word);
-        if estimate_tokens(&current_words.join(" ")) >= chunk_size {
-            chunks.push(current_words.join(" "));
-            current_words.clear();
-        }
-    }
-    if !current_words.is_empty() {
-        chunks.push(current_words.join(" "));
-    }
-    chunks
+fn filename(file: &str) -> &str {
+    Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("text")
 }
 
-fn add_overlap(chunks: &[String], overlap: usize) -> Vec<String> {
-    if chunks.len() <= 1 || overlap == 0 {
-        return chunks.to_vec();
-    }
-
-    let mut result = vec![chunks[0].clone()];
-    for i in 1..chunks.len() {
-        let prev_words: Vec<&str> = chunks[i - 1].split_whitespace().collect();
-        let overlap_words = if prev_words.len() > overlap {
-            &prev_words[prev_words.len() - overlap..]
-        } else {
-            &prev_words
-        };
-        let overlap_text = overlap_words.join(" ");
-        result.push(format!("{overlap_text} {}", chunks[i]));
-    }
-    result
-}
-
-struct MarkdownSection {
-    headers: Vec<String>,
-    content: String,
-    start_line: usize,
-    end_line: usize,
-    section_type: &'static str,
-    language: Option<String>,
-}
-
-fn parse_markdown_structure(content: &str) -> Vec<MarkdownSection> {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut sections = Vec::new();
-    let mut current_headers: Vec<String> = Vec::new();
-    let mut current_content: Vec<&str> = Vec::new();
-    let mut current_start = 0;
-    let mut in_code_block = false;
-    let mut code_block_start = 0;
-    let mut code_block_lang: Option<String> = None;
-    let mut code_block_lines: Vec<&str> = Vec::new();
-
-    let fence_re = &*FENCE_RE;
-    let header_re = &*HEADER_RE;
-
-    let save_section = |headers: &[String],
-                        content_lines: &[&str],
-                        start: usize,
-                        end: usize|
-     -> Option<MarkdownSection> {
-        let text = content_lines.join("\n");
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        Some(MarkdownSection {
-            headers: headers.to_vec(),
-            content: trimmed.to_string(),
-            start_line: start,
-            end_line: end,
-            section_type: "text",
-            language: None,
-        })
+fn markdown_passages(file: &str, source: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut append_section = |bytes, line, title: Option<&str>| {
+        let (name, kind) = title.map_or((filename(file), "text"), |name| (name, "section"));
+        append_passages(&mut blocks, file, source, bytes, line, name, kind);
     };
-
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(caps) = fence_re.captures(line) {
-            if !in_code_block {
-                if let Some(section) = save_section(
-                    &current_headers,
-                    &current_content,
-                    current_start,
-                    i.saturating_sub(1),
-                ) {
-                    sections.push(section);
-                }
-                current_content.clear();
-                in_code_block = true;
-                code_block_start = i;
-                code_block_lang = caps.get(2).map(|m| m.as_str().to_string());
-                code_block_lines.clear();
-            } else {
-                in_code_block = false;
-                let code_content = code_block_lines.join("\n");
-                if !code_content.trim().is_empty() {
-                    sections.push(MarkdownSection {
-                        headers: current_headers.clone(),
-                        content: code_content,
-                        start_line: code_block_start,
-                        end_line: i,
-                        section_type: "code",
-                        language: code_block_lang.take(),
-                    });
-                }
-                current_start = i + 1;
-            }
+    let (mut section_byte, mut section_line, mut title) = (0, 0, None);
+    let mut fence = None;
+    let mut offset = 0;
+    for (line, raw) in source.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += raw.len();
+        let markup = raw.trim_start_matches(' ');
+        if raw.len() - markup.len() > 3 {
             continue;
         }
-
-        if in_code_block {
-            code_block_lines.push(line);
-            continue;
-        }
-
-        if let Some(caps) = header_re.captures(line) {
-            if let Some(section) = save_section(
-                &current_headers,
-                &current_content,
-                current_start,
-                i.saturating_sub(1),
-            ) {
-                sections.push(section);
+        if let Some((marker, width, tail)) = fence_marker(markup) {
+            match fence {
+                None if marker == b'~' || !tail.contains('`') => fence = Some((marker, width)),
+                Some((open, min_width))
+                    if marker == open && width >= min_width && tail.trim().is_empty() =>
+                {
+                    fence = None;
+                }
+                _ => {}
             }
-
-            let level = caps.get(1).unwrap().as_str().len();
-            let title = caps.get(2).unwrap().as_str().trim().to_string();
-            current_headers.truncate(level - 1);
-            current_headers.push(title);
-            current_content.clear();
-            current_start = i;
-        } else {
-            current_content.push(line);
+        } else if fence.is_none()
+            && let Some(heading) = markdown_heading(markup)
+        {
+            append_section(section_byte..start, section_line, title);
+            (section_byte, section_line, title) = (start, line, Some(heading));
         }
     }
-
-    if let Some(section) = save_section(
-        &current_headers,
-        &current_content,
-        current_start,
-        lines.len().saturating_sub(1),
-    ) {
-        sections.push(section);
-    }
-
-    sections
+    append_section(section_byte..source.len(), section_line, title);
+    blocks
 }
 
-fn extract_markdown_blocks(file_path: &str, content: &str) -> Vec<Block> {
-    let sections = parse_markdown_structure(content);
-    let mut blocks = Vec::new();
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let marker = *line.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = line.bytes().take_while(|&ch| ch == marker).count();
+    (width >= 3).then(|| (marker, width, &line[width..]))
+}
 
-    for section in sections {
-        let context = if section.headers.is_empty() {
-            None
+fn markdown_heading(line: &str) -> Option<&str> {
+    let level = line.bytes().take_while(|&ch| ch == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let title = line[level..].strip_prefix([' ', '\t'])?.trim();
+    (!title.is_empty()).then(|| &title[..title.floor_char_boundary(MAX_HEADING_BYTES)])
+}
+
+fn append_passages(
+    blocks: &mut Vec<Block>,
+    file: &str,
+    source: &str,
+    bytes: Range<usize>,
+    mut line: usize,
+    name: &str,
+    kind: &str,
+) {
+    let mut offset = bytes.start;
+    let mut remaining = &source[bytes];
+    while !remaining.is_empty() {
+        let cap = remaining.floor_char_boundary(MAX_PASSAGE_BYTES);
+        let window = &remaining[..cap];
+        let end = if cap == remaining.len() {
+            cap
+        } else if let Some(newline) = window.rfind('\n') {
+            newline + 1
         } else {
-            Some(section.headers.join(" > "))
+            // Minified config or a long line of prose: prefer a word boundary,
+            // but never let an unbroken run defeat the size cap.
+            window
+                .rmatch_indices(char::is_whitespace)
+                .next()
+                .map_or(cap, |(i, separator)| i + separator.len())
         };
-
-        if section.section_type == "code" {
-            let lang = section.language.as_deref().unwrap_or("code");
-            let prefix = match &context {
-                Some(ctx) => format!("{ctx} | {lang}"),
-                None => lang.to_string(),
-            };
-            let content_with_context = format!("{prefix}\n{}", section.content);
-
+        let (passage, rest) = remaining.split_at(end);
+        let newlines = passage.bytes().filter(|&ch| ch == b'\n').count();
+        if !passage.trim().is_empty() {
             blocks.push(Block {
-                id: Block::make_id(file_path, section.start_line, lang),
-                file: file_path.to_string(),
-                block_type: "code".to_string(),
-                name: lang.to_string(),
-                start_line: section.start_line,
-                end_line: section.end_line,
-                content: content_with_context.clone(),
-                skeleton: content_with_context,
-            });
-            continue;
-        }
-
-        let chunks = split_text_recursive(&section.content, CHUNK_SIZE);
-        let chunks = add_overlap(&chunks, CHUNK_OVERLAP);
-
-        for (chunk_idx, chunk) in chunks.iter().enumerate() {
-            if estimate_tokens(chunk) < MIN_CHUNK_SIZE {
-                continue;
-            }
-
-            let block_type = if section.headers.is_empty() {
-                "text"
-            } else {
-                "section"
-            };
-            let name = section.headers.last().cloned().unwrap_or_default();
-            let content_with_context = match &context {
-                Some(ctx) => format!("{ctx} | {chunk}"),
-                None => chunk.clone(),
-            };
-
-            blocks.push(Block {
-                id: Block::make_id(file_path, section.start_line + chunk_idx, &name),
-                file: file_path.to_string(),
-                block_type: block_type.to_string(),
-                name,
-                start_line: section.start_line,
-                end_line: section.end_line,
-                content: content_with_context.clone(),
-                skeleton: content_with_context,
+                // Several passages can start on the same physical line.
+                id: format!("{file}:byte:{offset}"),
+                file: file.to_string(),
+                block_type: kind.to_string(),
+                name: name.to_string(),
+                start_line: line,
+                end_line: line + newlines - usize::from(passage.ends_with('\n')),
+                content: passage.to_string(),
+                skeleton: passage.to_string(),
             });
         }
+        remaining = rest;
+        offset += end;
+        line += newlines;
     }
-
-    blocks
 }
 
-fn extract_plain_text_blocks(file_path: &str, content: &str) -> Vec<Block> {
-    let chunks = split_text_recursive(content, CHUNK_SIZE);
-    let chunks = add_overlap(&chunks, CHUNK_OVERLAP);
-    let mut blocks = Vec::new();
-    let mut line_num = 0;
+#[cfg(test)]
+mod tests {
+    use crate::extract::text::{MAX_PASSAGE_BYTES, extract_text_blocks, fallback_passages};
 
-    for chunk in &chunks {
-        if estimate_tokens(chunk) < MIN_CHUNK_SIZE {
-            continue;
-        }
-
-        let chunk_lines = chunk.matches('\n').count() + 1;
-        let name = std::path::Path::new(file_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("text");
-
-        blocks.push(Block {
-            id: Block::make_id(file_path, line_num, name),
-            file: file_path.to_string(),
-            block_type: "text".to_string(),
-            name: name.to_string(),
-            start_line: line_num,
-            end_line: line_num + chunk_lines,
-            content: chunk.clone(),
-            skeleton: chunk.clone(),
-        });
-
-        line_num += chunk_lines;
+    #[test]
+    fn unbroken_unicode_line_keeps_all_bytes_and_uses_distinct_ids() {
+        let source = format!("\n{}\n", "→".repeat(MAX_PASSAGE_BYTES));
+        let passages = fallback_passages("data", &source);
+        assert!(passages.len() > 1);
+        assert!(passages.windows(2).all(|pair| pair[0].id != pair[1].id));
+        assert!(passages.iter().all(|passage| {
+            passage.content.len() <= MAX_PASSAGE_BYTES
+                && passage.end_line == 1
+                && passage.start_line == 1
+        }));
+        assert_eq!(
+            passages
+                .iter()
+                .map(|block| block.content.as_str())
+                .collect::<String>(),
+            &source[1..]
+        );
     }
 
-    blocks
+    #[test]
+    fn markdown_keeps_headings_and_fences_as_source_not_synthetic_text() {
+        let source = "# Use\r\n\r\n````sh\r\n# A comment\r\n```\r\n# Still fenced\r\n````\r\n\r\n## Install\r\napt install og\r\n## End\r\n";
+        let blocks = extract_text_blocks("guide.MD", source);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].name, "Use");
+        assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 7));
+        assert_eq!(blocks[1].name, "Install");
+        assert_eq!((blocks[1].start_line, blocks[1].end_line), (8, 9));
+        assert_eq!(blocks[1].content, "## Install\r\napt install og\r\n");
+        assert_eq!(blocks[2].content, "## End\r\n");
+        assert_eq!(
+            blocks
+                .into_iter()
+                .map(|block| block.content)
+                .collect::<String>(),
+            source
+        );
+    }
 }

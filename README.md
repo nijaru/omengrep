@@ -10,7 +10,7 @@ og "authentication flow" ./src
 
 ## What it does
 
-omengrep extracts functions, classes, and methods from source files using tree-sitter, then indexes each block with static embeddings plus BM25 keywords. Queries match against both indexes, so searching "error handling" finds `errorHandler()` and `AppError` — not just comments containing those words.
+Use a few words to find relevant source when you don't know what the repo calls it. omengrep searches functions, methods, and other code blocks alongside passages from docs, config, and other text files. It combines keyword ranking with a small local embedding model, so "error handling" can find `errorHandler()` and `AppError` even when the phrase isn't present.
 
 ```bash
 $ og build ./src
@@ -128,7 +128,7 @@ At search time the channels fuse with RRF, then code-aware boosts (exact name, p
 
 Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Fingerprint diffing re-embeds only changed files on rebuild.
 
-**Upgrading:** run `og build` to regenerate an incompatible index. This includes OmenDB indexes from 0.0.3 and older development builds of 0.0.4 with whole-second timestamps. You can reclaim space used by legacy index files with `og clean`.
+**Upgrading:** run `og build` to regenerate an incompatible index, including indexes from earlier builds that used the old text chunker. You can reclaim space used by legacy index files with `og clean`.
 
 ## Benchmarks
 
@@ -138,7 +138,7 @@ Measured numbers live in [`bench/results/`](bench/results/) with methodology, en
 
 **Code** (25 languages): Bash, C, C++, C#, CSS, Elixir, Go, HCL, HTML, Java, JavaScript, JSON, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TOML, TypeScript, YAML, Zig
 
-**Text**: Markdown, plain text (chunked by headers)
+**Text**: Markdown is split at headings where possible. Other eligible UTF-8 text uses bounded passages when no code structure is available. Ignore rules, binary detection, and file-size limits still apply.
 
 ## License
 

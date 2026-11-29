@@ -57,17 +57,13 @@ impl Extractor {
             self.parsers.insert(ext.clone(), (parser, language, query));
         }
 
-        let Some((parser, _language, query)) = self.parsers.get_mut(&ext) else {
-            return Ok(fallback_head(rel_path, content));
-        };
-
-        let Some(query) = query else {
-            return Ok(fallback_head(rel_path, content));
+        let Some((parser, _, Some(query))) = self.parsers.get_mut(&ext) else {
+            return Ok(text::fallback_passages(rel_path, content));
         };
 
         let content_bytes = content.as_bytes();
         let Some(tree) = parser.parse(content_bytes, None) else {
-            return Ok(fallback_head(rel_path, content));
+            return Ok(text::fallback_passages(rel_path, content));
         };
 
         let mut cursor = tree_sitter::QueryCursor::new();
@@ -118,7 +114,7 @@ impl Extractor {
         }
 
         if blocks.is_empty() {
-            return Ok(fallback_head(rel_path, content));
+            return Ok(text::fallback_passages(rel_path, content));
         }
 
         // Remove outer blocks whose content is fully covered by inner blocks.
@@ -309,32 +305,6 @@ fn extract_skeleton(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
     skeleton.extend_from_slice(&source[body_end..end_byte]);
 
     String::from_utf8(skeleton).ok()
-}
-
-/// Fallback: return first 50 lines as a single block.
-fn fallback_head(file_path: &str, content: &str) -> Vec<Block> {
-    let end_byte = content
-        .match_indices('\n')
-        .nth(49)
-        .map(|(i, _)| i)
-        .unwrap_or(content.len());
-    let fallback_content = &content[..end_byte];
-
-    let name = Path::new(file_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown");
-
-    vec![Block {
-        id: Block::make_id(file_path, 0, name),
-        file: file_path.to_string(),
-        block_type: "file".to_string(),
-        name: name.to_string(),
-        start_line: 0,
-        end_line: fallback_content.lines().count().saturating_sub(1),
-        content: fallback_content.to_string(),
-        skeleton: fallback_content.to_string(),
-    }]
 }
 
 #[cfg(test)]

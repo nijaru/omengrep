@@ -574,31 +574,51 @@ fn context_scope_excludes_sibling_directory() {
     );
 }
 
-// --- markdown chunking (v0.0.3 regression: chunks shared one ID) ---
-
 #[test]
-fn markdown_long_section_indexes_all_chunks() {
+fn text_passages_find_late_content_at_its_source_lines() {
     let tmp = TempDir::new().unwrap();
-    let long_content = "detailed explanation of the semantic indexing pipeline. ".repeat(40)
-        + &"additional content about vector embeddings and retrieval. ".repeat(20);
-    let md = format!("# Architecture\n\n{long_content}\n");
-    std::fs::write(tmp.path().join("README.md"), &md).unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let filler = "A line explaining how the service starts and stops.\n".repeat(90);
+    let inputs = [
+        (
+            "service.conf",
+            format!("{filler}daemonlocktoken = true\n"),
+            "daemonlocktoken",
+        ),
+        (
+            "README.md",
+            format!("# Architecture\n\n{filler}retrybudgettoken controls shutdown.\n"),
+            "retrybudgettoken",
+        ),
+    ];
+    for (file, source, _) in &inputs {
+        std::fs::write(tmp.path().join(file), source).unwrap();
+    }
+    og().args(["build", "--deterministic", "-q", root])
+        .assert()
+        .success();
 
-    let out = og()
-        .args(["build", "--deterministic", tmp.path().to_str().unwrap()])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let blocks: usize = stderr
-        .split_whitespace()
-        .skip_while(|w| *w != "Indexed")
-        .nth(1)
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
-    assert!(
-        blocks >= 2,
-        "long markdown section must produce ≥2 indexed chunks; got {blocks}"
-    );
+    for (file, source, term) in inputs {
+        let (out, hits) = run_json(&["-q", "--no-semantic", "--json", term, root]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hit = &hits[0];
+        assert_eq!(hit["file"], file);
+        let start = hit["line"].as_u64().unwrap() as usize;
+        let end = hit["end_line"].as_u64().unwrap() as usize;
+        assert!(start > 50);
+        assert_eq!(end, source.lines().count());
+        let passage = source
+            .split_inclusive('\n')
+            .skip(start - 1)
+            .take(end - start + 1)
+            .collect::<String>();
+        assert!(passage.contains(term));
+        assert_eq!(hit["content"], passage);
+    }
 }
 
 // --- outline / context JSON surfaces (new in 0.0.4, replacing v0.0.3 shapes) ---

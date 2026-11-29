@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// A code block extracted from a source file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
-    /// Block ID: "rel/path:start_line:name"
+    /// Extraction key, unique within the index.
     pub id: String,
     /// Relative file path from index root.
     pub file: String,

@@ -8,9 +8,9 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::types::Block;
 
-/// Catalog + sidecar storage schema version. Bump on incompatible changes.
-/// Version 2 stores file mtimes in nanoseconds rather than seconds.
-pub const SCHEMA_VERSION: i64 = 2;
+/// Version of indexed data, including extraction, catalog and vector layout.
+/// Version 3 rebuilds text passages with source coordinates and full fallback coverage.
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -51,7 +51,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
 
         CREATE TABLE IF NOT EXISTS blocks (
             id INTEGER PRIMARY KEY,         -- row id, stable within generation
-            block_key TEXT NOT NULL UNIQUE, -- "rel/path:start_line:name"
+            block_key TEXT NOT NULL UNIQUE, -- extraction key, not the vector rowid
             file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
             block_type TEXT NOT NULL,
             name TEXT NOT NULL,
@@ -130,8 +130,7 @@ pub fn count_blocks(conn: &Connection) -> Result<usize> {
     Ok(conn.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get::<_, i64>(0))? as usize)
 }
 
-/// Files present in the catalog with zero indexed blocks (extraction
-/// yielded nothing: below chunk minimum, no constructs).
+/// Files present in the catalog that yielded no indexed blocks.
 pub fn count_empty_files(conn: &Connection) -> Result<usize> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM files f WHERE NOT EXISTS (SELECT 1 FROM blocks b WHERE b.file = f.path)",
