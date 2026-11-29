@@ -86,6 +86,7 @@ pub fn run(params: &SearchParams<'_>) -> Result<()> {
         false,
         Some(&root),
         params.context_lines,
+        Some(query),
         params.highlight.then_some(query),
     );
 
@@ -143,6 +144,7 @@ fn run_similar(
         true,
         root.as_deref(),
         params.context_lines,
+        None,
         params.highlight.then_some(name.unwrap_or("")),
     );
 

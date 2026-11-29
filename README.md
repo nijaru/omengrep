@@ -77,7 +77,7 @@ og context -n 12 --symbols 5 . # Ranked files/symbols, token-budgeted
 
 Set `OG_AUTO_BUILD=1` to build the index automatically on first search. Searching a changed tree auto-updates the index first; a failed refresh is reported as an error.
 
-Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search, outline, and context report 1-based lines.
+Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search, outline, and context report 1-based lines. In the terminal, a search hit links to the start of its preview, which can open deeper in a block when query terms match there. JSON keeps the full block and its original range.
 
 Exit codes: 0 = match found, 1 = no match, 2 = error.
 

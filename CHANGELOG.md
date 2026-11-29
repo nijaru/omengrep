@@ -46,6 +46,8 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 - Text without a supported parser is indexed beyond the first 50 lines.
   Text and Markdown hits carry the source lines of each passage, not a
   section-wide or reconstructed range. Run `og build` to refresh older indexes.
+- Terminal search previews can show query terms deeper in a block and link to
+  the displayed source lines. JSON ranges and content are unchanged.
 - Search scope and filters apply before the result limit in both text and
   file-reference searches. Exclusions are globs, not substring matches.
 - Search output and `file:line` references use 1-based lines. Missing

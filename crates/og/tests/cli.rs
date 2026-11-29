@@ -702,7 +702,53 @@ fn context_json_output_shape() {
     assert!(first["symbols"].as_array().unwrap().len() <= 3);
 }
 
-// --- highlight (ported: terminal-only styling) ---
+// --- terminal previews ---
+
+#[test]
+fn text_search_preview_opens_at_the_shown_source_line() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let source = "\nfn schedule() {\n    let retries = 5;\n    // Set the backoff.\n    let base = retries * 2;\n\n    let backoff_jitter = base + 1;\n}\n";
+    std::fs::write(tmp.path().join("retry.rs"), source).unwrap();
+    og().args(["build", "--deterministic", "-q", root])
+        .assert()
+        .success();
+
+    let out = og()
+        .args(["-q", "--no-semantic", "-C", "1", "backoff jitter", root])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+    let mut lines = stdout.lines();
+    let header = lines.next().unwrap();
+    assert!(header.contains("retry.rs") && header.contains("schedule"));
+    assert!(header.contains("\x1b[33m7\x1b[39m"), "{header}");
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .contains("let backoff_jitter = base + 1;")
+    );
+
+    let (out, hits) = run_json(&[
+        "-q",
+        "--no-semantic",
+        "--json",
+        "-C",
+        "1",
+        "backoff jitter",
+        root,
+    ]);
+    assert!(out.status.success());
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["end_line"], 8);
+    assert!(
+        hits[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("fn schedule")
+    );
+}
 
 #[test]
 fn highlight_marks_query_terms_in_default_output() {
