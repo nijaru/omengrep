@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use og_core::output;
-use og_core::search;
-use og_core::types::{BlockRef, EXIT_NO_MATCH, FileRef, OutputFormat};
+use omengrep::output;
+use omengrep::search;
+use omengrep::types::{BlockRef, EXIT_NO_MATCH, FileRef, OutputFormat};
 
 pub struct SearchParams<'a> {
     pub num_results: usize,

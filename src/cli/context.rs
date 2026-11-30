@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use og_core::types::EXIT_NO_MATCH;
-use og_core::{context, output};
+use omengrep::types::EXIT_NO_MATCH;
+use omengrep::{context, output};
 
 pub struct ContextParams<'a> {
     pub path: &'a Path,

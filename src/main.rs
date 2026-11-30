@@ -8,6 +8,6 @@ fn main() {
             return;
         }
         eprintln!("error: {e:#}");
-        std::process::exit(og_core::EXIT_ERROR);
+        std::process::exit(omengrep::EXIT_ERROR);
     }
 }

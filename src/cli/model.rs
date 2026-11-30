@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 
-use og_core::model::Embedder as _;
-use og_core::model::potion;
+use omengrep::model::Embedder as _;
+use omengrep::model::potion;
 
 pub fn status() -> Result<()> {
     // Status is a read-only probe: it must never download. Presence is a

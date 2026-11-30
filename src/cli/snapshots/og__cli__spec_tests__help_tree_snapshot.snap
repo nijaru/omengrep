@@ -1,5 +1,5 @@
 ---
-source: crates/og/src/cli/mod.rs
+source: src/cli/mod.rs
 expression: tree
 ---
 === og ===

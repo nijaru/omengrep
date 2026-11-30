@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use og_core::index::{self, Index};
-use og_core::types::EXIT_ERROR;
+use omengrep::index::{self, Index};
+use omengrep::types::EXIT_ERROR;
 
 pub fn run(path: &Path) -> Result<()> {
     let start = path

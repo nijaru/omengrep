@@ -1358,17 +1358,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "og-core"
+name = "omengrep"
 version = "0.0.4"
 dependencies = [
  "anyhow",
+ "assert_cmd",
  "blake3",
  "globset",
  "half",
  "hf-hub",
  "ignore",
+ "insta",
  "memmap2",
  "owo-colors",
+ "predicates",
  "rayon",
  "regex",
  "rusqlite",
@@ -1401,20 +1404,6 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-yaml",
  "tree-sitter-zig",
-]
-
-[[package]]
-name = "omengrep"
-version = "0.0.4"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "insta",
- "og-core",
- "owo-colors",
- "predicates",
- "serde_json",
- "tempfile",
  "usage-rs",
 ]
 

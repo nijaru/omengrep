@@ -6,7 +6,7 @@
 
 ```bash
 cargo build --release                 # Build
-cargo install --path crates/og       # Install binary (crates.io name: omengrep)
+cargo install --locked --path .       # Install og from the checkout
 og "query" ./src                      # Search; auto-index a small directory
 og build ./src                        # Warm, build, or repair explicitly
 og similar 'file.rs#func'              # Find similar code (by name)
@@ -24,7 +24,7 @@ Search: BM25 + trigram + optional exact vector scan -> RRF fuse -> Code-aware bo
 
 Index generations (.og/):
 - Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically.
-- An opened `index/snapshot.rs` snapshot keeps its catalog, manifest, and vector store together; never update published files in place.
+- An opened `src/index/snapshot.rs` snapshot keeps its catalog, manifest, and vector store together; never update published files in place.
 - Generation identity includes content, model, schema, and the pending vector count.
 - Use SQLite-assigned rowids for vector positions: SQLite reuses freed max rowids, so don't append by arithmetic.
 - Searching: walks up to find index, filters results to search scope, stale-check auto-updates before search
@@ -41,10 +41,16 @@ Index generations (.og/):
 
 ## Project Structure
 
+Publish one Cargo package, `omengrep`, from the repository root. Keep command
+parsing and exit codes in the `og` binary; keep the search engine in the same
+package's library target so integration tests can exercise it without spawning
+the CLI.
+
 ```
-crates/og/          # CLI binary (usage-rs): search, build, status, clean, outline, context, model
-crates/og-core/     # All product logic
-├── lib.rs          # Re-exports
+src/
+├── main.rs         # og entry point
+├── cli/            # usage-rs commands and CLI presentation
+├── lib.rs          # Search engine module entry point
 ├── types.rs        # Block, SearchResult, FileRef
 ├── index.rs        # Incremental builds, generation publication and cleanup
 ├── index/snapshot.rs # Validated, read-only generation and pinned-model queries
@@ -62,7 +68,8 @@ crates/og-core/     # All product logic
 ├── output.rs       # Result formatting (default, json, no-content, files-only)
 ├── tokenize.rs     # BM25 identifier splitting
 └── synonyms.rs     # Query synonym expansion
-bench/              # Corpus generator, scale/parity/eval harnesses, qrels, results
+tests/              # CLI and engine integration tests and their fixtures
+bench/              # Benchmarks and frozen corpora; not shipped in the package
 ```
 
 ## Technology Stack
@@ -114,7 +121,7 @@ bench/              # Corpus generator, scale/parity/eval harnesses, qrels, resu
 - `--no-semantic` avoids model loading on both search and build. Semantic queries fill in missing vectors against the same catalog.
 - Search, similarity, outline, and context JSON paths use `root` + `file`; text paths resolve from the calling directory.
 - Output formats: default (colored), `--json`, `--no-content`, `-l` (files only)
-- GitHub release tags build binaries and update Homebrew independently of crates.io. Manual Release dispatch defaults to build-only; crates.io dispatch requires the tag and explicit opt-in after first publication and Trusted Publishing setup.
+- Release tags build GitHub binaries and update Homebrew independently of crates.io. Manual Release dispatch defaults to build-only; publish `omengrep` by dispatching from the public release tag with `publish-crate` enabled.
 
 ## Historical Context
 

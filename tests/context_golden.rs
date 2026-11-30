@@ -4,9 +4,9 @@
 //! The ranking math and JSON shapes are the v0.0.3 baseline; the goldens
 //! pin them against the new SQLite catalog.
 
-use og_core::context;
-use og_core::index::{self, Incremental};
-use og_core::model::DeterministicEmbedder;
+use omengrep::context;
+use omengrep::index::{self, Incremental};
+use omengrep::model::DeterministicEmbedder;
 
 const ALPHA_RS: &str = r#"pub struct Config {
     pub name: String,

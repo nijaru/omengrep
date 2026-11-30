@@ -6,8 +6,8 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      publish-crates:
-        description: "Publish crates.io packages for an existing release tag (unchecked: build only)"
+      publish-crate:
+        description: "Publish omengrep to crates.io for an existing release tag (unchecked: build only)"
         required: false
         type: boolean
         default: false
@@ -34,40 +34,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get version from tag or Cargo.toml
+      - name: Verify package version
         id: version
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG=${GITHUB_REF#refs/tags/}
-            VERSION=${TAG#v}
-            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Expected a release tag like v0.0.4, got $TAG"
-              exit 1
-            fi
-          else
-            VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
-            TAG="v$VERSION"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Tag: $TAG"
-          echo "Version: $VERSION"
-
-      - name: Verify Cargo.toml version matches tag
-        if: startsWith(github.ref, 'refs/tags/')
         env:
-          TAG_VERSION: ${{ steps.version.outputs.version }}
+          PUBLISH_CRATE: ${{ inputs.publish-crate }}
         run: |
-          CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
-
-          echo "Tag version: $TAG_VERSION"
-          echo "Cargo.toml version: $CARGO_VERSION"
-
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "ERROR: Tag version ($TAG_VERSION) doesn't match Cargo.toml ($CARGO_VERSION)"
+          VERSION=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TAG="v$VERSION"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match package version $VERSION"
             exit 1
           fi
-          echo "Version match confirmed"
+          if [[ "$PUBLISH_CRATE" == true && "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "::error::Dispatch crates.io publication from the $TAG release tag"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -80,20 +64,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --locked
 
-      - name: Verify workspace packages
-        run: |
-          # Cargo unpacks workspace dependencies into a local registry keyed
-          # by its path. Don't reuse a registry from a different build of the
-          # same unreleased version.
-          CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/og-package.XXXXXXXX")
-          export CARGO_TARGET_DIR
-          trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
-          cargo package --workspace --locked
+      - name: Verify Cargo package
+        run: cargo package --locked
 
   # ============================================================================
   # STAGE 2: Build binaries (parallel)
@@ -101,6 +78,7 @@ jobs:
 
   build-binaries:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'push' || !inputs.publish-crate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -205,10 +183,10 @@ jobs:
   # STAGE 4: Publish to crates.io (trusted publishing via OIDC)
   # ============================================================================
 
-  publish-crates:
-    name: Publish to crates.io
-    needs: [verify, build-binaries]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish-crates && startsWith(github.ref, 'refs/tags/')
+  publish-crate:
+    name: Publish omengrep to crates.io
+    needs: [verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish-crate && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -228,40 +206,25 @@ jobs:
           draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           test "$draft" = false
 
-      - name: Check crates.io is bootstrapped
+      - name: Check if this version is already published
+        id: registry
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          for crate in og/-c/og-core om/en/omengrep; do
-            status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' "https://index.crates.io/$crate")
-            case "$status" in
-              200) ;;
-              404) echo "::error::Publish the first version of ${crate##*/} manually and configure Trusted Publishing."; exit 1 ;;
-              *) echo "::error::Could not check ${crate##*/} on crates.io (HTTP $status)."; exit 1 ;;
-            esac
-          done
+          index=$(curl -fsS --retry 3 --max-time 30 https://index.crates.io/om/en/omengrep)
+          published=$(jq -scr --arg v "$VERSION" 'any(.[]; .vers == $v)' <<< "$index")
+          echo "published=$published" >> "$GITHUB_OUTPUT"
 
       - name: Get crates.io token via OIDC
+        if: steps.registry.outputs.published == 'false'
         uses: rust-lang/crates-io-auth-action@v1
         id: crates-io-auth
 
       - name: Publish to crates.io
+        if: steps.registry.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          # Publish the library before the binary so Cargo can resolve it.
-          publish() {
-            local crate=$1 index
-            index=$(curl -fsS --retry 3 --max-time 30 "https://index.crates.io/$2")
-            if jq -se --arg v "$VERSION" 'any(.[]; .vers == $v)' <<< "$index"; then
-              echo "$crate $VERSION already published; skipping"
-            else
-              result=$?
-              if [[ "$result" != 1 ]]; then return "$result"; fi
-              cargo publish --locked -p "$crate"
-            fi
-          }
-          publish og-core og/-c/og-core
-          publish omengrep om/en/omengrep
+        run: cargo publish --locked
 
   # ============================================================================
   # STAGE 6: Update Homebrew tap (after GitHub assets are public)

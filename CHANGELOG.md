@@ -39,9 +39,8 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 - Vector sidecar rows are fp16 (halved scan RSS); BM25 runs on SQLite
   FTS5 with identifier-split terms (OR-matched) plus a trigram channel;
   channels fuse with RRF (k=60) then code-aware boosts.
-- Install path is now `cargo install --path crates/og` (workspace); the
-  crates.io package is `omengrep` (the `og` package name belongs to another
-  crate), installing the same `og` binary.
+- The CLI and search engine ship in one Cargo package, `omengrep`. Run
+  `cargo install --locked --path .` from the checkout to install `og`.
 
 ### Removed
 
@@ -182,7 +181,8 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 - `og outline <file|dir>` — show block structure (name, type, line) for indexed files without content. Reads manifest metadata directly, no embedder load. Supports `--json` output.
 - `--context/-C N` — configurable content preview lines (default 5). No width truncation; terminal wraps naturally.
 - `--regex/-e PATTERN` — post-search filter applied to content and block name.
-- BM25 synonym expansion (`crates/og-core/src/synonyms.rs`) — ~120-entry vocabulary table expands query terms at search time (e.g., `auth` → `authenticate login session token`). No model or index rebuild required.
+- BM25 synonym expansion uses a ~120-entry vocabulary at search time (e.g.,
+  `auth` → `authenticate login session token`). No model or index rebuild required.
 
 ### Changed
 

@@ -1,4 +1,4 @@
-//! og-core: semantic code search on owned SQLite + mmap storage.
+//! omengrep: semantic code search on owned SQLite + mmap storage.
 //!
 //! [index] owns immutable generations, [search] resolves user queries and
 //! scopes, and [retrieve] ranks results inside an opened generation.

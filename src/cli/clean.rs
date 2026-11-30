@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use og_core::index;
+use omengrep::index;
 
 pub fn run(path: &Path, quiet: bool) -> Result<()> {
     let start = path

@@ -93,7 +93,7 @@ impl SearchOptions {
     fn params(&self) -> search::SearchParams<'_> {
         search::SearchParams {
             num_results: self.num_results,
-            format: og_core::types::OutputFormat::from_flags(
+            format: omengrep::types::OutputFormat::from_flags(
                 self.json,
                 self.files_only,
                 self.no_content,

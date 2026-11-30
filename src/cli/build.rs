@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use og_core::index;
-use og_core::model::DeterministicEmbedder;
+use omengrep::index;
+use omengrep::model::DeterministicEmbedder;
 
 pub fn run(
     path: &Path,

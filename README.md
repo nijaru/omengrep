@@ -11,11 +11,11 @@ Use `rg` for exact strings or every occurrence of a pattern. Use `og` for ranked
 
 ## Install
 
-Check the [GitHub releases](https://github.com/nijaru/omengrep/releases) for prebuilt binaries. To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
+Check the [GitHub releases](https://github.com/nijaru/omengrep/releases) for prebuilt binaries, or run `cargo install --locked omengrep` for the published crate. To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/nijaru/omengrep && cd omengrep
-cargo install --locked --path crates/og  # binary: og
+cargo install --locked --path .  # installs og
 ```
 
 The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it, and `og model install` downloads the model ahead of time.

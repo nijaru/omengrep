@@ -10,10 +10,10 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use og_core::index::{self, Incremental, Index};
-use og_core::model::DeterministicEmbedder;
-use og_core::model::Embedder;
-use og_core::retrieve;
+use omengrep::index::{self, Incremental, Index};
+use omengrep::model::DeterministicEmbedder;
+use omengrep::model::Embedder;
+use omengrep::retrieve;
 
 fn write(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
@@ -96,7 +96,7 @@ fn incremental_updates_keep_vector_rows_aligned() {
     let similar = retrieve::similar(
         &idx,
         "src/b.rs",
-        &og_core::types::BlockRef::Name("beta_v2".into()),
+        &omengrep::types::BlockRef::Name("beta_v2".into()),
         3,
     )
     .unwrap();
