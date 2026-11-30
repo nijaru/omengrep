@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.0.4] - Unreleased
+## [0.0.4] - 2026-11-30
 
 Complete Rust rewrite on owned storage (no OmenDB, no ONNX runtime). The
 index format changed: delete old `.og` directories or run `og build`,
