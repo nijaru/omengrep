@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use og_core::context;
-use og_core::types::{EXIT_ERROR, EXIT_MATCH};
+use og_core::types::EXIT_NO_MATCH;
+use og_core::{context, output};
 
 pub struct OutlineParams<'a> {
     pub path: &'a Path,
@@ -16,26 +16,22 @@ pub struct OutlineParams<'a> {
 }
 
 pub fn run(params: &OutlineParams<'_>) -> Result<()> {
-    let files = context::run_outline(
+    let (root, files) = context::run_outline(
         params.path,
         params.skeleton,
         params.max_tokens,
         params.quiet,
     )?;
 
-    if files.is_empty() {
-        eprintln!("No indexed files under {}", params.path.display());
-        std::process::exit(EXIT_ERROR);
-    }
-
     if params.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&context::outline_json(&files))?
-        );
+        output::print_located_json(&root, &files)?;
+    } else if files.is_empty() && !params.quiet {
+        eprintln!("No indexed files under {}", params.path.display());
     } else {
-        context::print_outline(&files);
+        context::print_outline(&root, &files)?;
     }
-
-    std::process::exit(EXIT_MATCH);
+    if files.is_empty() {
+        std::process::exit(EXIT_NO_MATCH);
+    }
+    Ok(())
 }

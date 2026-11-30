@@ -139,8 +139,25 @@ fn valid_generation_name(name: &str) -> bool {
     name.starts_with("g-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Use only a real directory for mutable index data. A symlink may point
+/// outside the project; builds and clean must not mutate that target.
+fn ensure_index_dir(path: &Path) -> Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(
+                std::fs::symlink_metadata(path)?.file_type().is_dir(),
+                "index path is not a real directory: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("creating index directory {}", path.display())),
+    }
+}
+
 fn open_writer_lock(og_dir: &Path) -> Result<std::fs::File> {
-    std::fs::create_dir_all(og_dir)?;
+    ensure_index_dir(og_dir)?;
     Ok(std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -168,13 +185,17 @@ pub fn clean(root: &Path) -> Result<()> {
     }
     for entry in std::fs::read_dir(&og_dir)? {
         let entry = entry?;
-        if entry.file_name() == "LOCK" {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some("generations" | "vectors") if kind.is_dir() => {
+                std::fs::remove_dir_all(entry.path())?
+            }
+            Some(
+                "generations" | "vectors" | "CURRENT.tmp" | "manifest.json" | ".manifest.json.tmp"
+                | "vectors.omen" | "vectors.segments" | "vectors.vecs" | "vectors.wal"
+                | "vectors.wal.meta",
+            ) if kind.is_file() || kind.is_symlink() => std::fs::remove_file(entry.path())?,
+            _ => {} // Preserve unrelated files and the writer lock.
         }
     }
     Ok(())
@@ -231,19 +252,26 @@ pub fn build_lexical(root: &Path, quiet: bool, mode: Incremental) -> Result<Inde
     build_with_model(root, None, quiet, mode)
 }
 
+/// Resolve and validate the build root before model loading or index writes.
+pub fn build_root(path: &Path) -> Result<PathBuf> {
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("opening index root {}", path.display()))?;
+    anyhow::ensure!(
+        root.is_dir(),
+        "index root must be a directory: {}",
+        root.display()
+    );
+    Ok(root)
+}
+
 fn build_with_model(
     root: &Path,
     embedder: Option<&dyn Embedder>,
     quiet: bool,
     mode: Incremental,
 ) -> Result<IndexStats> {
-    // Refuse to build against a nonexistent root: canonicalize() would
-    // silently fall back to the raw path and create_dir_all would mint
-    // the directory (plus an index inside it) from a typo.
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("index root {} does not exist", root.display()))?;
-    anyhow::ensure!(root.is_dir(), "index root must be a directory");
+    let root = build_root(root)?;
     let og_dir = root.join(INDEX_DIR);
     let _lock = lock_writer(&og_dir)?;
     let previous = current_generation(&og_dir);
@@ -341,10 +369,13 @@ fn publish(
 ) -> Result<IndexStats> {
     let og_dir = root.join(INDEX_DIR);
     let generations = og_dir.join("generations");
-    std::fs::create_dir_all(&generations)?;
+    ensure_index_dir(&generations)?;
     let staging = generations.join(".staging");
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
+    match std::fs::symlink_metadata(&staging) {
+        Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(&staging)?,
+        Ok(_) => std::fs::remove_file(&staging)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     if !quiet {
         let ignored = scan::count_ignore_files(root);
@@ -494,7 +525,13 @@ fn publish(
 
     // Publish: temp-write CURRENT + atomic rename.
     let current_tmp = og_dir.join("CURRENT.tmp");
-    std::fs::write(&current_tmp, &gen_name)?;
+    match std::fs::remove_file(&current_tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    use std::io::Write as _;
+    std::fs::File::create_new(&current_tmp)?.write_all(gen_name.as_bytes())?;
     if let Ok(d) = std::fs::File::open(og_dir.join("generations")) {
         let _ = d.sync_all();
     }

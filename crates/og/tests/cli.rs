@@ -114,6 +114,56 @@ fn clean_removes_index() {
 }
 
 #[test]
+fn clean_preserves_unrelated_index_directory_files() {
+    let tmp = build_fixture_index();
+    let note = tmp.path().join(".og/note.txt");
+    let legacy = tmp.path().join(".og/vectors.omen");
+    std::fs::write(&note, "keep me").unwrap();
+    std::fs::write(&legacy, "legacy index").unwrap();
+    og().current_dir(tmp.path())
+        .args(["clean", "typo"])
+        .assert()
+        .code(2);
+    assert!(tmp.path().join(".og/CURRENT").exists());
+    og().current_dir(tmp.path())
+        .args(["clean", "-q"])
+        .assert()
+        .success()
+        .stdout("");
+    assert!(!tmp.path().join(".og/CURRENT").exists());
+    assert!(!legacy.exists());
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "keep me");
+}
+
+#[cfg(unix)]
+#[test]
+fn index_writes_do_not_follow_index_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let keep = outside.path().join("keep");
+    let index_dir = tmp.path().join(".og");
+    std::fs::write(&keep, "preserve").unwrap();
+    std::fs::write(tmp.path().join("source.rs"), "fn run() {}").unwrap();
+    std::os::unix::fs::symlink(outside.path(), &index_dir).unwrap();
+    for args in [&["clean"][..], &["build", "--no-semantic"]] {
+        og().current_dir(tmp.path())
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("not a real directory"));
+    }
+    assert!(!outside.path().join("LOCK").exists());
+    std::fs::remove_file(&index_dir).unwrap();
+    std::fs::create_dir(&index_dir).unwrap();
+    std::os::unix::fs::symlink(&keep, index_dir.join("CURRENT.tmp")).unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "-q", "--no-semantic"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "preserve");
+}
+
+#[test]
 fn build_force_rebuilds() {
     let tmp = build_fixture_index();
     let before = std::fs::read_to_string(tmp.path().join(".og/CURRENT")).unwrap();
@@ -432,15 +482,18 @@ fn search_json_output_shape() {
 #[test]
 fn search_no_content_strips_content() {
     let tmp = build_fixture_index();
-    let (_out, parsed) = run_json(&[
+    let (out, parsed) = run_json(&[
         "--no-content",
+        "--json",
         "-q",
         "error",
         tmp.path().to_str().unwrap(),
         "-n",
         "2",
     ]);
+    assert!(out.status.success());
     assert!(parsed.as_array().unwrap()[0].get("content").is_none());
+    og().args(["-l", "--json", "error"]).assert().code(2);
 }
 
 #[test]
@@ -514,7 +567,7 @@ fn similar_search_by_name_uses_raw_score() {
     // 0.0.4 shows raw fused scores.
     let file_ref = format!("{}#AppError", tmp.path().join("errors.rs").display());
     let out = og()
-        .args(["-q", &file_ref, tmp.path().to_str().unwrap()])
+        .args(["similar", "-q", &file_ref, tmp.path().to_str().unwrap()])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -529,7 +582,7 @@ fn similar_search_by_name_uses_raw_score() {
 }
 
 #[test]
-fn similar_search_resolves_one_based_lines_and_emits_empty_json() {
+fn similar_search_distinguishes_no_matches_from_invalid_references() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("seed.py"),
@@ -542,21 +595,60 @@ fn similar_search_resolves_one_based_lines_and_emits_empty_json() {
     og().args(["build", "--deterministic", "-q", root])
         .assert()
         .success();
-    og().args(["-q", "--no-semantic", "-l", "-n", "1", "seed.py:2"])
+    og().args([
+        "similar",
+        "-q",
+        "--no-semantic",
+        "-l",
+        "-n",
+        "1",
+        "seed.py:2",
+    ])
+    .current_dir(tmp.path())
+    .assert()
+    .success()
+    .stdout("plum.py\n");
+
+    for format in ["--json", "--no-content"] {
+        og().args([
+            "similar",
+            "-q",
+            "--no-semantic",
+            format,
+            "seed.py:2",
+            "orange.py",
+        ])
+        .current_dir(tmp.path())
+        .assert()
+        .code(1)
+        .stdout("[]\n");
+    }
+    for (reference, diagnostic) in [
+        ("seed.py#missing", "no indexed block named"),
+        ("seed.py:99", "no indexed block at seed.py:99"),
+        ("seed.py:0", "reference line must be a positive integer"),
+        ("seed.py:line", "reference line must be a positive integer"),
+        ("seed.py#", "reference symbol name cannot be empty"),
+        ("seed.py", "expected a reference"),
+        ("typo.py:2", "opening reference file typo.py"),
+    ] {
+        og().args(["similar", "-q", "--no-semantic", "--json", reference])
+            .current_dir(tmp.path())
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains(diagnostic));
+    }
+    std::fs::write(
+        tmp.path().join("mention.py"),
+        "def unrelated(): return 'seed.py:99'\n",
+    )
+    .unwrap();
+    og().args(["-q", "--no-semantic", "-l", "seed.py:99"])
         .current_dir(tmp.path())
         .assert()
         .success()
-        .stdout("plum.py\n");
-
-    for reference in ["seed.py#missing", "seed.py:99", "seed.py:0"] {
-        for format in ["--json", "--no-content"] {
-            og().args(["-q", format, reference])
-                .current_dir(tmp.path())
-                .assert()
-                .code(1)
-                .stdout("[]\n");
-        }
-    }
+        .stdout(predicate::str::contains("mention.py"));
 }
 
 #[test]
@@ -614,6 +706,7 @@ fn restrictions_apply_before_top_k() {
         assert_eq!(hits[0]["line"], 1);
     }
     og().args([
+        "similar",
         "-q",
         "--no-semantic",
         "-l",
@@ -876,6 +969,10 @@ fn outline_json_shape() {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let files = parsed.as_array().unwrap();
     assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0]["root"],
+        tmp.path().canonicalize().unwrap().to_str().unwrap()
+    );
     let blocks = files[0]["blocks"].as_array().unwrap();
     assert!(!blocks.is_empty());
     for key in ["name", "type", "line", "end_line"] {
@@ -928,6 +1025,7 @@ fn context_json_output_shape() {
 
     let first = &files[0];
     for key in [
+        "root",
         "file",
         "score",
         "definition_score",
@@ -959,7 +1057,11 @@ fn text_search_preview_opens_at_the_shown_source_line() {
     let mut lines = stdout.lines();
     let header = lines.next().unwrap();
     assert!(header.contains("retry.rs") && header.contains("schedule"));
-    assert!(header.contains("\x1b[33m7\x1b[39m"), "{header}");
+    assert!(header.contains("retry.rs:7"), "{header}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "piped output should be plain text"
+    );
     assert!(
         lines
             .next()
@@ -991,6 +1093,8 @@ fn text_search_preview_opens_at_the_shown_source_line() {
 fn highlight_marks_query_terms_in_default_output() {
     let tmp = build_fixture_index();
     let out = og()
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
         .args([
             "--highlight",
             "-q",
@@ -1004,7 +1108,10 @@ fn highlight_marks_query_terms_in_default_output() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("\x1b[33m"),
+        stdout
+            .lines()
+            .skip(1)
+            .any(|line| line.contains("\x1b[1;33m") || line.contains("\x1b[33m")),
         "highlight output must contain yellow ANSI styling; got: {stdout}"
     );
 }
@@ -1085,10 +1192,16 @@ fn build_nonexistent_root_is_error_not_silent_create() {
     // with exit 0.
     let tmp = TempDir::new().unwrap();
     let ghost = tmp.path().join("typo-dir");
-    og().args(["build", "-q", ghost.to_str().unwrap()])
+    let cache = TempDir::new().unwrap();
+    og().env("HF_HOME", cache.path())
+        .args(["build", "-q", ghost.to_str().unwrap()])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("does not exist"));
+        .stderr(
+            predicate::str::contains("opening index root")
+                .and(predicate::str::contains("Downloading").not()),
+        );
+    assert!(cache.path().read_dir().unwrap().next().is_none());
     assert!(!ghost.exists(), "build must not create the root directory");
 }
 
@@ -1108,12 +1221,70 @@ fn context_zero_truncation_says_what_happened() {
     let tmp = build_fixture_index();
     og().args(["context", "-n", "0", tmp.path().to_str().unwrap()])
         .assert()
-        .code(2)
+        .code(1)
         .stderr(predicate::str::contains("-n/--symbols is 0"));
-    og().args(["context", "--symbols", "0", tmp.path().to_str().unwrap()])
+    og().args([
+        "context",
+        "--json",
+        "--symbols",
+        "0",
+        tmp.path().to_str().unwrap(),
+    ])
+    .assert()
+    .code(1)
+    .stdout("[]\n")
+    .stderr("");
+}
+
+#[test]
+fn structured_paths_open_from_nested_working_directories() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("nested.rs"), "fn nested_symbol() {}\n").unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "-q", "--no-semantic"])
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("-n/--symbols is 0"));
+        .success();
+    for command in ["outline", "context"] {
+        let out = og()
+            .current_dir(&src)
+            .args([command, "-q"])
+            .env_remove("CLICOLOR_FORCE")
+            .assert()
+            .success();
+        assert!(out.get_output().stdout.starts_with(b"nested.rs"));
+        let out = og()
+            .current_dir(&src)
+            .args([command, "-q", "--json"])
+            .assert()
+            .success();
+        let parsed: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let hit = &parsed[0];
+        let file =
+            std::path::Path::new(hit["root"].as_str().unwrap()).join(hit["file"].as_str().unwrap());
+        assert_eq!(file, src.join("nested.rs").canonicalize().unwrap());
+    }
+}
+
+#[test]
+fn empty_outline_and_context_scopes_emit_empty_json() {
+    let tmp = build_fixture_index();
+    std::fs::create_dir(tmp.path().join("empty")).unwrap();
+    for command in ["outline", "context"] {
+        og().current_dir(tmp.path())
+            .args([command, "--json", "empty"])
+            .assert()
+            .code(1)
+            .stdout("[]\n")
+            .stderr("");
+        og().current_dir(tmp.path())
+            .args([command, "--json", "typo"])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("opening outline/context path"));
+    }
 }
 
 #[test]

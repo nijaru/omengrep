@@ -27,6 +27,12 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 
 ### Changed
 
+- Use `og similar 'file.rs#name'` or `og similar file.rs:42` for block
+  similarity. Ordinary queries are always text. Invalid references report
+  an error instead of falling through to another search.
+- Search, outline, and context print openable paths in text output and a
+  `root` alongside each index-relative `file` in JSON output. Empty results
+  use exit 1 and valid empty JSON. Piped text is uncolored by default.
 - Default model is now `minishlab/potion-code-16M-v2` (static Model2Vec,
   256-d, MIT), loaded natively — no ONNX runtime, sub-100ms startup,
   offline after first download.
@@ -45,14 +51,18 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 
 ### Fixed
 
+- Build validates its path before loading the model. Invalid status,
+  outline, context, and clean paths no longer fall back to an ancestor.
+- Clean preserves unrelated files. Builds and cleanup refuse a symlinked
+  index directory, and publishing never writes through a leftover
+  `CURRENT.tmp` symlink.
+- Similarity ignores shared language keywords such as `def` and `return`
+  in its keyword channel; boilerplate alone doesn't count as a match.
 - Same-line definitions get distinct source-span keys. Classes with methods
   remain searchable, and text outside definitions (including constants and
   comments) is indexed. Run `og build` to update older indexes.
 - On Unix, freshness also checks change time: a same-size edit remains
   detectable even when the modification time is restored.
-- Terminal and files-only search paths resolve from the calling directory.
-  Search JSON includes `root` as the base for its relative `file` paths.
-  Bare filenames no longer switch to similar-code search.
 - Keyword-only search and `og build --no-semantic` do not load the embedding
   model. Semantic search fills in pending vectors when needed.
 - Directory and file scopes use indexed catalog lookups. Narrow scopes
@@ -67,9 +77,7 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
   names in text search, even with a one-result limit.
 - Search scope and filters apply before the result limit in both text and
   file-reference searches. Exclusions are globs, not substring matches.
-- Search output and `file:line` references use 1-based lines. Missing
-  names and out-of-range lines no longer resolve to an unrelated block.
-  Empty similar-code results emit `[]` in JSON modes.
+- Search output and `file:line` references use 1-based lines.
 - File timestamps retain subsecond precision. Run `og build` to upgrade
   an index written by an earlier development build. Search reports
   refresh errors rather than silently returning older results.
@@ -90,7 +98,7 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
   `corrupt` with a recovery hint instead of `up to date` over garbage;
   `build --force` no longer discards its fresh build when the
   generation name collides with a corrupt one.
-- `og context -n 0` / `--symbols 0` say what happened instead of
+- `og context -n 0` / `--symbols 0` report an empty result instead of
   reporting "No indexed files".
 - Empty-result `--json` output is a valid `[]` (was zero bytes of
   stdout before exit 1).

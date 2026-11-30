@@ -58,7 +58,7 @@ fn fixture() -> tempfile::TempDir {
 #[test]
 fn outline_skeleton_golden() {
     let dir = fixture();
-    let files = context::run_outline(
+    let (_, files) = context::run_outline(
         &dir.path().join("src/alpha.rs"),
         true,  // skeleton
         8000,  // max tokens (default; not binding on this fixture)
@@ -114,7 +114,7 @@ fn outline_skeleton_golden() {
 #[test]
 fn outline_scopes_to_subdir() {
     let dir = fixture();
-    let files = context::run_outline(&dir.path().join("src"), false, 8000, false).unwrap();
+    let (_, files) = context::run_outline(&dir.path().join("src"), false, 8000, false).unwrap();
     let names: Vec<&str> = files.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(names, vec!["src/alpha.rs", "src/beta.rs"]);
     // No skeletons requested: entries carry None.
@@ -130,17 +130,17 @@ fn outline_includes_prose_but_context_excludes_it() {
     let dir = fixture();
     let root = dir.path();
     // Outline lists every indexed file, prose included.
-    let files = context::run_outline(root, false, 8000, false).unwrap();
+    let (_, files) = context::run_outline(root, false, 8000, false).unwrap();
     assert!(files.iter().any(|f| f.file == "notes.md"));
     // Context ranking only sees symbol blocks.
-    let ranked = context::run_context(root, 12, 5, false, 8000, false).unwrap();
+    let (_, ranked) = context::run_context(root, 12, 5, false, 8000, false).unwrap();
     assert!(!ranked.iter().any(|f| f.file == "notes.md"));
 }
 
 #[test]
 fn context_golden() {
     let dir = fixture();
-    let ranked = context::run_context(dir.path(), 5, 3, false, 8000, false).unwrap();
+    let (_, ranked) = context::run_context(dir.path(), 5, 3, false, 8000, false).unwrap();
     let json = serde_json::to_string_pretty(&context::context_json(&ranked)).unwrap();
     let expected = r#"[
   {
@@ -214,7 +214,7 @@ fn context_golden() {
 fn context_token_budget_keeps_top_ranked_first() {
     let dir = fixture();
     // Starvation budget: only the top file's top symbol must survive.
-    let ranked = context::run_context(dir.path(), 12, 5, false, 4, false).unwrap();
+    let (_, ranked) = context::run_context(dir.path(), 12, 5, false, 4, false).unwrap();
     assert!(!ranked.is_empty());
     assert_eq!(ranked[0].file, "src/alpha.rs");
     assert!(!ranked[0].symbols.is_empty());
@@ -224,9 +224,10 @@ fn context_token_budget_keeps_top_ranked_first() {
 #[test]
 fn outline_empty_scope_returns_no_files() {
     let dir = fixture();
-    let files = context::run_outline(&dir.path().join("src/empty"), false, 8000, false).unwrap();
+    let (_, files) =
+        context::run_outline(&dir.path().join("src/empty"), false, 8000, false).unwrap();
     assert!(files.is_empty());
-    let ranked =
+    let (_, ranked) =
         context::run_context(&dir.path().join("src/empty"), 12, 5, false, 8000, false).unwrap();
     assert!(ranked.is_empty());
 }
@@ -248,28 +249,37 @@ fn context_sql_scope_is_case_sensitive_and_component_bounded() -> anyhow::Result
     // Use SQLite directly so case-only siblings also work on case-insensitive filesystems.
     let conn = rusqlite::Connection::open_in_memory()?;
     og_core::catalog::init_schema(&conn)?;
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
     for path in [
         "Mod/a.rs",
         "Mod/sub/b.rs",
         "mod/a.rs",
         "Module/a.rs",
         "Mod0/a.rs",
-    ] {
-        conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
+    ]
+    .map(native)
+    {
+        conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [&path])?;
         conn.execute(
             "INSERT INTO blocks VALUES (NULL, ?1, ?1, 'function', '', 0, 0, '', '', 1)",
-            [path],
+            [&path],
         )?;
     }
-    conn.execute("INSERT INTO files VALUES ('Mod/empty.rs', 0, 0, 0, '')", [])?;
+    conn.execute(
+        "INSERT INTO files VALUES (?1, 0, 0, 0, '')",
+        [native("Mod/empty.rs")],
+    )?;
 
     let files = context::files_in_scope(&conn, Some("Mod"))?;
-    assert_eq!(files, ["Mod/a.rs", "Mod/empty.rs", "Mod/sub/b.rs"]);
-    let files = context::files_in_scope(&conn, Some("Mod/a.rs"))?;
-    assert_eq!(files, ["Mod/a.rs"]);
+    assert_eq!(
+        files,
+        ["Mod/a.rs", "Mod/empty.rs", "Mod/sub/b.rs"].map(native)
+    );
+    let files = context::files_in_scope(&conn, Some(&native("Mod/a.rs")))?;
+    assert_eq!(files, [native("Mod/a.rs")]);
     let blocks = context::load_block_rows(&conn, Some("Mod"), false)?;
     let paths: Vec<_> = blocks.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(paths, ["Mod/a.rs", "Mod/sub/b.rs"]);
+    assert_eq!(paths, ["Mod/a.rs", "Mod/sub/b.rs"].map(native));
     Ok(())
 }
 
@@ -285,7 +295,7 @@ fn scope_like_metacharacters_do_not_wildcard_in_sql() {
     index::build_with(root, &embedder, true, Incremental::Auto).unwrap();
 
     // `_` in the scope must match a literal underscore, not any char.
-    let files = context::run_outline(&root.join("my_mod"), false, 8000, false).unwrap();
+    let (_, files) = context::run_outline(&root.join("my_mod"), false, 8000, false).unwrap();
     let names: Vec<&str> = files.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(names, vec!["my_mod/a.rs"]);
 }

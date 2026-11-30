@@ -6,8 +6,8 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      dry-run:
-        description: "Build only, don't publish"
+      publish-crates:
+        description: "Publish crates.io packages for an existing release tag (unchecked: build only)"
         required: false
         type: boolean
         default: false
@@ -40,6 +40,10 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             TAG=${GITHUB_REF#refs/tags/}
             VERSION=${TAG#v}
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Expected a release tag like v0.0.4, got $TAG"
+              exit 1
+            fi
           else
             VERSION=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
             TAG="v$VERSION"
@@ -98,6 +102,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: og-aarch64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact_name: og-x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
 
@@ -110,9 +117,18 @@ jobs:
 
       - name: Build release binary
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/og LICENSE dist/
+
+      - name: Smoke test the release binary
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          printf 'fn packaged_probe() {}\n' > "$fixture/source.rs"
+          dist/og --version
+          dist/og --no-semantic --json -q -n 1 packaged_probe "$fixture" \
+            | grep -F '"name": "packaged_probe"'
 
       - name: Create tarball
         run: |
@@ -136,7 +152,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     needs: [verify, build-binaries]
-    if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -153,7 +169,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          awk -v header="## [$VERSION]" '
+            index($0, header) == 1 { notes = 1; next }
+            /^## / && notes { exit }
+            notes { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
           # Resume a draft on retry, but never modify a published release.
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" == true ]]; then
@@ -163,7 +186,7 @@ jobs:
             gh release create "$TAG" \
               --verify-tag \
               --title "$TAG" \
-              --generate-notes \
+              --notes-file release-notes.md \
               --draft \
               artifacts/*
           fi
@@ -175,9 +198,10 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [verify, build-binaries]
-    if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
+    if: github.event_name == 'workflow_dispatch' && inputs.publish-crates && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
@@ -185,6 +209,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Check the GitHub release is public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          test "$draft" = false
+
+      - name: Check crates.io is bootstrapped
+        run: |
+          for crate in og/-c/og-core om/en/omengrep; do
+            status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' "https://index.crates.io/$crate")
+            case "$status" in
+              200) ;;
+              404) echo "::error::Publish the first version of ${crate##*/} manually and configure Trusted Publishing."; exit 1 ;;
+              *) echo "::error::Could not check ${crate##*/} on crates.io (HTTP $status)."; exit 1 ;;
+            esac
+          done
 
       - name: Get crates.io token via OIDC
         uses: rust-lang/crates-io-auth-action@v1
@@ -195,20 +238,20 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          # New crates need a manual first publication before enabling OIDC.
           # Publish the library before the binary so Cargo can resolve it.
           publish() {
-            local crate=$1 status
-            status=$(curl -sS --retry 3 --max-time 30 -o /dev/null -w '%{http_code}' \
-              "https://crates.io/api/v1/crates/$crate/$VERSION")
-            case "$status" in
-              200) echo "$crate $VERSION already published; skipping" ;;
-              404) cargo publish --locked -p "$crate" ;;
-              *) echo "Could not check $crate $VERSION on crates.io (HTTP $status)" >&2; return 1 ;;
-            esac
+            local crate=$1 index
+            index=$(curl -fsS --retry 3 --max-time 30 "https://index.crates.io/$2")
+            if jq -se --arg v "$VERSION" 'any(.[]; .vers == $v)' <<< "$index"; then
+              echo "$crate $VERSION already published; skipping"
+            else
+              result=$?
+              if [[ "$result" != 1 ]]; then return "$result"; fi
+              cargo publish --locked -p "$crate"
+            fi
           }
-          publish og-core
-          publish omengrep
+          publish og-core og/-c/og-core
+          publish omengrep om/en/omengrep
 
   # ============================================================================
   # STAGE 6: Update Homebrew tap (after GitHub assets are public)
@@ -217,7 +260,7 @@ jobs:
   update-homebrew:
     name: Update Homebrew Tap
     needs: [verify, finalize]
-    if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -293,13 +336,13 @@ jobs:
           fi
 
   # ============================================================================
-  # STAGE 5: Finalize GitHub release after crates.io publication
+  # STAGE 5: Finalize GitHub release independently of crates.io
   # ============================================================================
 
   finalize:
     name: Finalize Release
-    needs: [verify, create-release, publish-crates]
-    if: startsWith(github.ref, 'refs/tags/') && !inputs.dry-run
+    needs: [verify, create-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -323,4 +366,4 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "- **Version**: $VERSION" >> $GITHUB_STEP_SUMMARY
           echo "- **GitHub Release**: https://github.com/nijaru/omengrep/releases/tag/$TAG" >> $GITHUB_STEP_SUMMARY
-          echo "- **crates.io**: https://crates.io/crates/omengrep/$VERSION" >> $GITHUB_STEP_SUMMARY
+          echo "- **crates.io**: separate workflow dispatch after Trusted Publishing is configured" >> $GITHUB_STEP_SUMMARY

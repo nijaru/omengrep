@@ -1,4 +1,4 @@
-//! og CLI: search, build, status, clean, outline, context, model.
+//! og CLI: search, similar, build, status, clean, outline, context, model.
 //! usage-rs surface: one declaration drives parsing, help, dispatch,
 //! and the portable spec (docs/completions via usage-cli).
 
@@ -21,12 +21,21 @@ use usage::{Args, Cli, Run, Subcommands};
 // "value" mode does that and a typo degrades into a nonsense search).
 #[usage(bin = "og", version, unknown_flags = "error")]
 struct Og {
-    /// Search query or file reference (file#name, file:line)
+    /// Words or identifier to search for
     query: Option<String>,
 
-    /// Directory to search (default: current directory, or the reference's index)
+    /// Directory or file to search (default: current directory)
     path: Option<PathBuf>,
 
+    #[usage(flatten)]
+    search: SearchOptions,
+
+    #[usage(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct SearchOptions {
     /// Number of results
     #[usage(short = 'n', default = "10")]
     num_results: usize,
@@ -36,10 +45,10 @@ struct Og {
     json: bool,
 
     /// List files only
-    #[usage(short = 'l', long)]
+    #[usage(short = 'l', long, conflicts("--json", "--no-content"))]
     files_only: bool,
 
-    /// JSON output without content field
+    /// JSON output without source content
     #[usage(long)]
     no_content: bool,
 
@@ -74,15 +83,34 @@ struct Og {
     /// Highlight query-related tokens in terminal previews
     #[usage(long)]
     highlight: bool,
+}
 
-    /// Subcommand to run
-    #[usage(subcommand)]
-    command: Option<Command>,
+impl SearchOptions {
+    fn params(&self) -> search::SearchParams<'_> {
+        search::SearchParams {
+            num_results: self.num_results,
+            format: og_core::types::OutputFormat::from_flags(
+                self.json,
+                self.files_only,
+                self.no_content,
+            ),
+            quiet: self.quiet,
+            file_types: self.file_types.as_deref(),
+            exclude: &self.exclude,
+            code_only: self.code_only,
+            no_semantic: self.no_semantic,
+            context_lines: self.context_lines,
+            regex: self.regex.as_deref(),
+            highlight: self.highlight,
+        }
+    }
 }
 
 #[derive(Subcommands)]
 #[usage(run)]
 enum Command {
+    /// Find code similar to an indexed block
+    Similar(Similar),
     /// Build or update index
     Build(Build),
     /// Show index status
@@ -95,6 +123,27 @@ enum Command {
     Context(Context),
     /// Embedding model management
     Model(Model),
+}
+
+#[derive(Args)]
+struct Similar {
+    /// Reference block as FILE:LINE (1-based) or FILE#NAME
+    reference: String,
+    /// Restrict matches to this file or directory (default: the reference's index)
+    path: Option<PathBuf>,
+    #[usage(flatten)]
+    search: SearchOptions,
+}
+
+impl Run for Similar {
+    type Output = anyhow::Result<()>;
+    fn run(self) -> Self::Output {
+        search::run_similar(
+            &self.reference.parse()?,
+            self.path.as_deref(),
+            &self.search.params(),
+        )
+    }
 }
 
 #[derive(Args)]
@@ -266,24 +315,7 @@ pub fn run() -> anyhow::Result<()> {
         // No subcommand: `og "query" [path]` is the default search
         // surface; a completely bare `og` prints help.
         None => match cli.query {
-            Some(query) => search::run(&search::SearchParams {
-                query: Some(query.as_str()),
-                path: cli.path.as_deref(),
-                num_results: cli.num_results,
-                format: og_core::types::OutputFormat::from_flags(
-                    cli.json,
-                    cli.files_only,
-                    cli.no_content,
-                ),
-                quiet: cli.quiet,
-                file_types: cli.file_types.as_deref(),
-                exclude: &cli.exclude,
-                code_only: cli.code_only,
-                no_semantic: cli.no_semantic,
-                context_lines: cli.context_lines,
-                regex: cli.regex.as_deref(),
-                highlight: cli.highlight,
-            }),
+            Some(query) => search::run(&query, cli.path.as_deref(), &cli.search.params()),
             None => {
                 let page = Og::render_help(Og::command(), false).unwrap_or_default();
                 print!("{page}");

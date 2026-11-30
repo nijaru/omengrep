@@ -1,4 +1,4 @@
-//! Query surface: hybrid search + file-reference similar-code search.
+//! Query surface: hybrid text search and explicit block similarity.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -54,7 +54,7 @@ fn auto_build_enabled() -> bool {
     })
 }
 
-/// Similar-code search from a file reference (file#name, file:line, file).
+/// Similar-code search from a named block or a 1-based line.
 pub fn run_similar(
     reference: &FileRef,
     path: Option<&Path>,
@@ -63,63 +63,40 @@ pub fn run_similar(
     quiet: bool,
     filters: &Filters,
 ) -> Result<(PathBuf, Vec<SearchResult>)> {
-    let (ref_path, line, name) = reference.parts();
-    let abs = Path::new(ref_path)
+    let abs = reference
+        .path
         .canonicalize()
-        .with_context(|| format!("opening reference file {ref_path}"))?;
+        .with_context(|| format!("opening reference file {}", reference.path.display()))?;
+    anyhow::ensure!(abs.is_file(), "reference must be a file: {}", abs.display());
     let (index_root, found) = index::find_index_root(&abs);
-    if !found {
-        anyhow::bail!("No index found. Run 'og build' first.");
-    }
+    anyhow::ensure!(
+        found,
+        "No index found for the reference. Search its directory or run 'og build <directory>'."
+    );
 
-    let idx = index::open_for_search(&index_root, quiet, with_semantic)?;
     let scope = match path {
-        Some(path) => Scope::within(&index_root, &path.canonicalize()?)?,
+        Some(path) => Scope::within(
+            &index_root,
+            &path
+                .canonicalize()
+                .with_context(|| format!("opening search path {}", path.display()))?,
+        )?,
         None => Scope::All,
     };
-    let rel = abs.strip_prefix(&index_root)?.to_string_lossy();
-    let hits =
-        retrieve::similar_filtered(&idx, (&rel, line, name), k, with_semantic, filters, &scope)?;
+    let idx = index::open_for_search(&index_root, quiet, with_semantic)?;
+    let rel = abs
+        .strip_prefix(&index_root)?
+        .to_str()
+        .context("reference path is not UTF-8")?;
+    let hits = retrieve::similar_filtered(
+        &idx,
+        (rel, &reference.block),
+        k,
+        with_semantic,
+        filters,
+        &scope,
+    )?;
     Ok((index_root, hits))
-}
-
-/// Only marked file references switch to similarity search. A bare query
-/// is text even when a file with that name exists.
-pub fn parse_file_reference(query: &str) -> Option<FileRef> {
-    if query.is_empty() {
-        return None;
-    }
-
-    if let Some(hash_pos) = query.rfind('#') {
-        let file_part = &query[..hash_pos];
-        let name = &query[hash_pos + 1..];
-        if !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-            && Path::new(file_part).is_file()
-        {
-            return Some(FileRef::ByName {
-                path: file_part.to_string(),
-                name: name.to_string(),
-            });
-        }
-    }
-
-    if let Some(colon_pos) = query.rfind(':') {
-        let file_part = &query[..colon_pos];
-        let line_part = &query[colon_pos + 1..];
-        if let Ok(line) = line_part.parse::<usize>()
-            && Path::new(file_part).is_file()
-        {
-            return Some(FileRef::ByLine {
-                path: file_part.to_string(),
-                line,
-            });
-        }
-    }
-
-    None
 }
 
 /// Query restrictions shared by text and similar-code search.

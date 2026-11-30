@@ -71,7 +71,13 @@ fn incremental_updates_keep_vector_rows_aligned() {
     }
 
     // Similar-code (file#name path) works on the updated generation.
-    let similar = retrieve::similar(&idx, "src/b.rs", None, Some("beta_v2"), 3).unwrap();
+    let similar = retrieve::similar(
+        &idx,
+        "src/b.rs",
+        &og_core::types::BlockRef::Name("beta_v2".into()),
+        3,
+    )
+    .unwrap();
     assert!(
         similar.iter().all(|r| r.name != "beta_v2"),
         "reference block must be excluded"

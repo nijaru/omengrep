@@ -12,13 +12,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::index::Index;
 use crate::scope_sql::PathScope;
 use crate::search::{Filters, Scope};
-use crate::types::SearchResult;
+use crate::types::{BlockRef, SearchResult};
 
 /// RRF constant (standard 60 from TREC).
 const RRF_K: f32 = 60.0;
@@ -135,13 +135,12 @@ pub(crate) fn search_with_signal(
 pub fn similar(
     index: &Index,
     file: &str,
-    line: Option<usize>,
-    name: Option<&str>,
+    reference: &BlockRef,
     k: usize,
 ) -> Result<Vec<SearchResult>> {
     similar_filtered(
         index,
-        (file, line, name),
+        (file, reference),
         k,
         true,
         &Filters::default(),
@@ -151,19 +150,20 @@ pub fn similar(
 
 pub(crate) fn similar_filtered(
     index: &Index,
-    (file, line, name): (&str, Option<usize>, Option<&str>),
+    (file, reference): (&str, &BlockRef),
     k: usize,
     with_semantic: bool,
     filters: &Filters,
     scope: &Scope,
 ) -> Result<Vec<SearchResult>> {
+    let (block_id, ref_name, ref_content) = resolve_reference(&index.conn, file, reference)?
+        .with_context(|| match reference {
+            BlockRef::Name(name) => format!("no indexed block named {name:?} in {file}"),
+            BlockRef::Line(line) => format!("no indexed block at {file}:{line}"),
+        })?;
     if k == 0 {
         return Ok(Vec::new());
     }
-    let Some((block_id, ref_name, ref_content)) = resolve_reference(&index.conn, file, line, name)?
-    else {
-        return Ok(Vec::new());
-    };
     let pool = fetch_k(k);
     let eligible = Candidates::new(&index.conn, filters, scope, Some(block_id))?;
     if eligible.is_empty() {
@@ -174,12 +174,12 @@ pub(crate) fn similar_filtered(
     } else {
         Vec::new()
     };
-    let ref_terms = crate::tokenize::split_identifiers(&ref_content);
+    let ref_terms = crate::tokenize::similarity_terms(&ref_content);
     let bm25_hits = bm25_search(&index.conn, &ref_terms, pool, &eligible)?;
 
     let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
     let mut results = hydrate(&index.conn, fused)?;
-    crate::boost::boost_results(&mut results, name.unwrap_or(&ref_name));
+    crate::boost::boost_results(&mut results, &ref_name);
     Ok(results)
 }
 
@@ -441,39 +441,32 @@ fn hydrate(conn: &rusqlite::Connection, ranked: Vec<(i64, f32)>) -> Result<Vec<S
 
 // --- similar-search helpers ---
 
-/// Resolve a reference (file, optional line/name) to (block_id, name, content).
+/// Resolve a reference to (block_id, name, content).
 fn resolve_reference(
     conn: &rusqlite::Connection,
     file: &str,
-    line: Option<usize>,
-    name: Option<&str>,
+    reference: &BlockRef,
 ) -> Result<Option<(i64, String, String)>> {
     let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
-    let row = if let Some(name) = name {
-        conn.query_row(
+    let row = match reference {
+        BlockRef::Name(name) => conn.query_row(
             "SELECT id, name, content FROM blocks WHERE file = ?1 AND name = ?2
              ORDER BY start_line, id LIMIT 1",
             rusqlite::params![file, name],
             read,
-        )
-    } else if let Some(line) = line {
-        let Some(zero_based) = line.checked_sub(1).and_then(|n| i64::try_from(n).ok()) else {
-            return Ok(None);
-        };
-        conn.query_row(
-            "SELECT id, name, content FROM blocks
-             WHERE file = ?1 AND start_line <= ?2 AND end_line >= ?2
-             ORDER BY (end_line - start_line), id LIMIT 1",
-            rusqlite::params![file, zero_based],
-            read,
-        )
-    } else {
-        conn.query_row(
-            "SELECT id, name, content FROM blocks WHERE file = ?1
-             ORDER BY start_line, id LIMIT 1",
-            [file],
-            read,
-        )
+        ),
+        BlockRef::Line(line) => {
+            let Ok(zero_based) = i64::try_from(line.get() - 1) else {
+                return Ok(None);
+            };
+            conn.query_row(
+                "SELECT id, name, content FROM blocks
+                 WHERE file = ?1 AND start_line <= ?2 AND end_line >= ?2
+                 ORDER BY (block_type = 'file'), (end_line - start_line), id LIMIT 1",
+                rusqlite::params![file, zero_based],
+                read,
+            )
+        }
     };
     Ok(row.optional()?)
 }

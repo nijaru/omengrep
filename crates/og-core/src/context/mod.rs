@@ -12,12 +12,14 @@
 pub mod outline;
 pub mod rank;
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use owo_colors::OwoColorize;
+use anyhow::{Context, Result};
+use owo_colors::Style;
 
 use crate::index::{self, Index};
+use crate::output::{color_enabled, display_paths, output_style};
 use crate::scope_sql::PathScope;
 
 pub use outline::{OutlineFile, build_outline, outline_json, print_default as print_outline};
@@ -76,7 +78,9 @@ pub struct ScopedIndex {
 }
 
 pub fn open_scoped(path: &Path, quiet: bool) -> Result<ScopedIndex> {
-    let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let start = path
+        .canonicalize()
+        .with_context(|| format!("opening outline/context path {}", path.display()))?;
     let (index_root, found) = index::find_index_root(&start);
     anyhow::ensure!(
         found,
@@ -99,7 +103,7 @@ pub fn open_scoped(path: &Path, quiet: bool) -> Result<ScopedIndex> {
 /// Legacy scope rule: exact file match or `<prefix>/` directory prefix.
 pub fn scope_matches(file: &str, scope: Option<&str>) -> bool {
     match scope {
-        Some(prefix) => file == prefix || file.starts_with(&format!("{prefix}/")),
+        Some(prefix) => file == prefix || Path::new(file).starts_with(prefix),
         None => true,
     }
 }
@@ -108,7 +112,7 @@ pub fn scope_matches(file: &str, scope: Option<&str>) -> bool {
 fn context_scope(scope: Option<&str>) -> PathScope<'_> {
     scope.map_or(PathScope::All, |prefix| PathScope::Tree {
         prefix,
-        separator: b'/',
+        separator: std::path::MAIN_SEPARATOR as u8,
     })
 }
 
@@ -158,18 +162,20 @@ pub fn load_block_rows(
     Ok(rows)
 }
 
-/// Block structure of indexed files in scope. Returns empty when no files
-/// are in scope (CLI maps this to EXIT_NO_MATCH / legacy EXIT_ERROR).
+/// Index root and block structure of indexed files in scope.
 pub fn run_outline(
     path: &Path,
     include_skeleton: bool,
     max_tokens: usize,
     quiet: bool,
-) -> Result<Vec<OutlineFile>> {
+) -> Result<(PathBuf, Vec<OutlineFile>)> {
     let scoped = open_scoped(path, quiet)?;
     let files = files_in_scope(&scoped.index.conn, scoped.scope.as_deref())?;
     let rows = load_block_rows(&scoped.index.conn, scoped.scope.as_deref(), true)?;
-    Ok(build_outline(&files, &rows, include_skeleton, max_tokens))
+    Ok((
+        scoped.index_root,
+        build_outline(&files, &rows, include_skeleton, max_tokens),
+    ))
 }
 
 /// Ranked files + symbols for compact code context.
@@ -180,7 +186,7 @@ pub fn run_context(
     include_skeleton: bool,
     max_tokens: usize,
     quiet: bool,
-) -> Result<Vec<RankedFile>> {
+) -> Result<(PathBuf, Vec<RankedFile>)> {
     let scoped = open_scoped(path, quiet)?;
     let rows = load_block_rows(&scoped.index.conn, scoped.scope.as_deref(), false)?;
     let blocks: Vec<IndexedBlock> = rows
@@ -196,7 +202,10 @@ pub fn run_context(
         })
         .collect();
     let ranked = rank_context(&blocks, num_files, symbols_per_file, include_skeleton);
-    Ok(pack_context(ranked, include_skeleton, max_tokens))
+    Ok((
+        scoped.index_root,
+        pack_context(ranked, include_skeleton, max_tokens),
+    ))
 }
 
 /// Token-budget packing over ranked files: rank order, include-if-fits,
@@ -241,33 +250,38 @@ pub fn context_json(ranked: &[RankedFile]) -> serde_json::Value {
     serde_json::to_value(ranked).unwrap_or(serde_json::Value::Null)
 }
 
-/// Legacy default (human) rendering, verbatim from v0.0.3.
-pub fn print_context(files: &[RankedFile]) {
+pub fn print_context(root: &Path, files: &[RankedFile]) -> io::Result<()> {
+    let path = display_paths(root);
+    let style = output_style(color_enabled());
+    let bold = style(Style::new().bold());
+    let dim = style(Style::new().dimmed());
+    let mut out = io::stdout().lock();
     for file in files {
-        println!(
-            "{} {} {} {}",
-            file.file.bold(),
-            format!("score:{:.1}", file.score).dimmed(),
-            format!("refs:{}", file.inbound_refs).dimmed(),
-            format!("files:{}", file.inbound_files).dimmed(),
-        );
-
+        writeln!(
+            out,
+            "{} {}",
+            bold.style(path(&file.file).display()),
+            dim.style(format_args!(
+                "score:{:.1} refs:{} files:{}",
+                file.score, file.inbound_refs, file.inbound_files
+            ))
+        )?;
         for symbol in &file.symbols {
-            println!(
+            writeln!(
+                out,
                 "  {:>5}  {:<12}  {} {}",
                 symbol.line,
-                symbol.block_type.dimmed(),
+                dim.style(&symbol.block_type),
                 symbol.name,
-                format!("score:{:.1}", symbol.score).dimmed(),
-            );
+                dim.style(format_args!("score:{:.1}", symbol.score))
+            )?;
             if let Some(skeleton) = &symbol.skeleton {
-                for line in skeleton.lines() {
-                    if !line.trim().is_empty() {
-                        println!("         {}", line.dimmed());
-                    }
+                for line in skeleton.lines().filter(|line| !line.trim().is_empty()) {
+                    writeln!(out, "         {}", dim.style(line))?;
                 }
             }
         }
-        println!();
+        writeln!(out)?;
     }
+    Ok(())
 }

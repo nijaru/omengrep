@@ -4,8 +4,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use og_core::context;
-use og_core::types::{EXIT_ERROR, EXIT_MATCH};
+use og_core::types::EXIT_NO_MATCH;
+use og_core::{context, output};
 
 pub struct ContextParams<'a> {
     pub path: &'a Path,
@@ -18,7 +18,7 @@ pub struct ContextParams<'a> {
 }
 
 pub fn run(params: &ContextParams<'_>) -> Result<()> {
-    let ranked = context::run_context(
+    let (root, ranked) = context::run_context(
         params.path,
         params.num_files,
         params.symbols_per_file,
@@ -27,23 +27,21 @@ pub fn run(params: &ContextParams<'_>) -> Result<()> {
         params.quiet,
     )?;
 
-    if ranked.is_empty() {
-        if params.num_files == 0 || params.symbols_per_file == 0 {
-            eprintln!("Nothing to show: -n/--symbols is 0 (no files or symbols requested)");
-        } else {
-            eprintln!("No indexed files under {}", params.path.display());
-        }
-        std::process::exit(EXIT_ERROR);
-    }
-
     if params.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&context::context_json(&ranked))?
-        );
+        output::print_located_json(&root, &ranked)?;
+    } else if ranked.is_empty() {
+        if !params.quiet {
+            if params.num_files == 0 || params.symbols_per_file == 0 {
+                eprintln!("Nothing to show: -n/--symbols is 0 (no files or symbols requested)");
+            } else {
+                eprintln!("No indexed symbols under {}", params.path.display());
+            }
+        }
     } else {
-        context::print_context(&ranked);
+        context::print_context(&root, &ranked)?;
     }
-
-    std::process::exit(EXIT_MATCH);
+    if ranked.is_empty() {
+        std::process::exit(EXIT_NO_MATCH);
+    }
+    Ok(())
 }

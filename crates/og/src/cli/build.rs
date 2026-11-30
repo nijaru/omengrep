@@ -23,11 +23,12 @@ pub fn run(
         index::build_lexical(path, quiet, mode)?;
         return Ok(());
     }
+    let root = index::build_root(path)?;
     let embedder: Box<dyn Embedder> = if deterministic {
         Box::new(og_core::model::DeterministicEmbedder::default())
     } else {
         og_core::model::default_embedder()?
     };
-    index::build_with(path, embedder.as_ref(), quiet, mode)?;
+    index::build_with(&root, embedder.as_ref(), quiet, mode)?;
     Ok(())
 }

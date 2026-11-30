@@ -2,13 +2,15 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use og_core::index::{self, Index};
 use og_core::types::EXIT_ERROR;
 
 pub fn run(path: &Path) -> Result<()> {
-    let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let start = path
+        .canonicalize()
+        .with_context(|| format!("opening status path {}", path.display()))?;
     let (root, found) = index::find_index_root(&start);
     if !found {
         println!("No index found (looked up from {})", start.display());
@@ -30,12 +32,7 @@ pub fn run(path: &Path) -> Result<()> {
 
     // Staleness: the same check searches auto-applies. Status is where a
     // human inspects, so say whether the index is fresh.
-    let freshness = match idx.needs_update(&root) {
-        Ok(true) => "stale (any search refreshes it, or run: og build)",
-        Ok(false) => "up to date",
-        // A failed scan is a real condition, not 'fresh' — say so.
-        Err(_) => "unknown (scan failed)",
-    };
+    let freshness = idx.needs_update(&root);
 
     let gen_dir = idx.generation_dir();
     let gen_name = gen_dir.file_name().unwrap_or_default().to_string_lossy();
@@ -45,7 +42,11 @@ pub fn run(path: &Path) -> Result<()> {
 
     println!("Index root:    {}", root.display());
     println!("Generation:   {} ({})", gen_name, size);
-    println!("Status:       {}", freshness);
+    match &freshness {
+        Ok(true) => println!("Status:       stale (search refreshes it, or run: og build)"),
+        Ok(false) => println!("Status:       up to date"),
+        Err(_) => println!("Status:       unknown (scan failed)"),
+    }
     println!("Files:         {}", m.files);
     println!("Blocks:        {}", m.blocks);
     if m.model_id.is_empty() {
@@ -60,6 +61,7 @@ pub fn run(path: &Path) -> Result<()> {
             m.pending_blocks
         );
     }
+    freshness.context("checking index freshness")?;
     Ok(())
 }
 

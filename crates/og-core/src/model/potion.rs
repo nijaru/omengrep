@@ -124,7 +124,8 @@ impl PotionEmbedder {
     /// Resolve the default model directory, downloading to the hf-hub cache
     /// on first use. Errors carry actionable messages for offline users.
     pub fn load_default() -> Result<Self> {
-        let dir = download_default_model()?;
+        let dir = download_default_model()
+            .context("embedding model unavailable; use --no-semantic for keyword search or run 'og model install' with network")?;
         Self::load_dir(&dir)
     }
 

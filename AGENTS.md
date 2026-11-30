@@ -9,8 +9,8 @@ cargo build --release                 # Build
 cargo install --path crates/og       # Install binary (crates.io name: omengrep)
 og "query" ./src                      # Search; auto-index a small directory
 og build ./src                        # Warm, build, or repair explicitly
-og file.rs#func                       # Find similar code (by name)
-og file.rs:42                         # Find similar code (by line)
+og similar 'file.rs#func'              # Find similar code (by name)
+og similar file.rs:42                 # Find similar code (by line)
 og outline ./src --skeleton           # Structural signatures
 og context ./src                      # Ranked file/symbol context
 cargo test                            # Run tests
@@ -107,11 +107,11 @@ bench/              # Corpus generator, scale/parity/eval harnesses, qrels, resu
 - Model identity pins the vector space: query embedding always uses the manifest's model; model/schema change forces full rebuild
 - Current interface: CLI + `--json`; no MCP or daemon is implemented
 - Exit codes: 0 = match found, 1 = no match, 2 = error
-- Marked refs: `file#name` or `file:line` for similarity; plain filenames are text queries.
+- `og similar` takes `file#name` or `file:line`; ordinary queries are always text.
 - `--no-semantic` avoids model loading on both search and build. Semantic queries fill in missing vectors against the same catalog.
-- Search JSON paths use `root` + `file`; terminal and files-only paths resolve from the calling directory.
+- Search, similarity, outline, and context JSON paths use `root` + `file`; text paths resolve from the calling directory.
 - Output formats: default (colored), `--json`, `--no-content`, `-l` (files only)
-- `--highlight` colors query-related tokens in terminal previews only; JSON and files-only output stay unstyled.
+- GitHub release tags build binaries and update Homebrew independently of crates.io. Manual Release dispatch defaults to build-only; crates.io dispatch requires the tag and explicit opt-in after first publication and Trusted Publishing setup.
 
 ## Historical Context
 

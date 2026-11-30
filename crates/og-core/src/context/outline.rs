@@ -2,10 +2,14 @@
 //! same scope filtering, path-then-line ordering, default + JSON shapes.
 //! Block rows come from the SQLite catalog instead of omendb metadata.
 
-use owo_colors::OwoColorize;
+use std::io::{self, Write};
+use std::path::Path;
+
+use owo_colors::Style;
 use serde::Serialize;
 
-use super::BlockRow;
+use crate::context::BlockRow;
+use crate::output::{color_enabled, display_paths, output_style};
 
 /// One block in an outline listing (1-based lines, matching v0.0.3 output).
 #[derive(Clone, Serialize)]
@@ -83,22 +87,29 @@ pub fn outline_json(files: &[OutlineFile]) -> serde_json::Value {
     serde_json::to_value(files).unwrap_or(serde_json::Value::Null)
 }
 
-pub fn print_default(files: &[OutlineFile]) {
+pub fn print_default(root: &Path, files: &[OutlineFile]) -> io::Result<()> {
+    let path = display_paths(root);
+    let style = output_style(color_enabled());
+    let bold = style(Style::new().bold());
+    let dim = style(Style::new().dimmed());
+    let mut out = io::stdout().lock();
     for file in files {
-        println!("{}", file.file.bold());
+        writeln!(out, "{}", bold.style(path(&file.file).display()))?;
         for entry in &file.blocks {
-            println!(
+            writeln!(
+                out,
                 "  {:>5}  {:<12}  {}",
                 entry.line,
-                entry.block_type.dimmed(),
+                dim.style(&entry.block_type),
                 entry.name
-            );
+            )?;
             if let Some(skeleton) = &entry.skeleton {
                 for line in skeleton.lines() {
-                    println!("         {}", line.dimmed());
+                    writeln!(out, "         {}", dim.style(line))?;
                 }
             }
         }
-        println!();
+        writeln!(out)?;
     }
+    Ok(())
 }

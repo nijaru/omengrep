@@ -1,3 +1,6 @@
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// A code block extracted from a source file.
@@ -55,22 +58,43 @@ pub struct SearchResult {
 
 /// Parsed file reference from CLI input.
 #[derive(Debug, Clone)]
-pub enum FileRef {
-    /// file#name — find block by name
-    ByName { path: String, name: String },
-    /// file:line — find block by 1-indexed line number
-    ByLine { path: String, line: usize },
-    /// file — find first block
-    ByFile { path: String },
+pub struct FileRef {
+    pub path: PathBuf,
+    pub block: BlockRef,
 }
 
-impl FileRef {
-    pub fn parts(&self) -> (&str, Option<usize>, Option<&str>) {
-        match self {
-            Self::ByName { path, name } => (path, None, Some(name)),
-            Self::ByLine { path, line } => (path, Some(*line), None),
-            Self::ByFile { path } => (path, None, None),
-        }
+#[derive(Debug, Clone)]
+pub enum BlockRef {
+    Name(String),
+    Line(NonZeroUsize),
+}
+
+impl std::str::FromStr for FileRef {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        use anyhow::Context;
+        let (path, selector) = value
+            .rsplit_once(['#', ':'])
+            .context("expected a reference like 'src/main.rs:42' or 'src/main.rs#main'")?;
+        anyhow::ensure!(!path.is_empty(), "reference file path cannot be empty");
+        let block = if value.as_bytes()[path.len()] == b'#' {
+            anyhow::ensure!(
+                !selector.trim().is_empty(),
+                "reference symbol name cannot be empty"
+            );
+            BlockRef::Name(selector.into())
+        } else {
+            BlockRef::Line(
+                selector
+                    .parse()
+                    .context("reference line must be a positive integer")?,
+            )
+        };
+        Ok(Self {
+            path: path.into(),
+            block,
+        })
     }
 }
 
@@ -91,10 +115,10 @@ impl OutputFormat {
     pub fn from_flags(json: bool, files_only: bool, no_content: bool) -> Self {
         if files_only {
             Self::FilesOnly
-        } else if json {
-            Self::Json
         } else if no_content {
             Self::NoContent
+        } else if json {
+            Self::Json
         } else {
             Self::Default
         }

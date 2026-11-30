@@ -7,7 +7,7 @@ use anyhow::Result;
 use og_core::index::{self, INDEX_DIR};
 
 pub fn run(path: &Path, quiet: bool) -> Result<()> {
-    let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let start = index::build_root(path)?;
     let (root, found) = if start.join(INDEX_DIR).is_dir() {
         // Includes a legacy or interrupted build without CURRENT.
         (start.clone(), true)
@@ -15,7 +15,9 @@ pub fn run(path: &Path, quiet: bool) -> Result<()> {
         index::find_index_root(&start)
     };
     if !found {
-        println!("No index found under {}", start.display());
+        if !quiet {
+            println!("No index found (looked up from {})", start.display());
+        }
         return Ok(());
     }
     let og_dir = root.join(INDEX_DIR);

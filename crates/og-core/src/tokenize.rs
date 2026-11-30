@@ -168,6 +168,21 @@ pub fn split_identifiers(text: &str) -> String {
     format!("{text} {}", extra.join(" "))
 }
 
+/// Terms from a reference block, not from an explicit user query. Skip
+/// boilerplate keywords so sharing only `def` or `return` isn't a match.
+pub(crate) fn similarity_terms(content: &str) -> String {
+    let expanded = split_identifiers(content);
+    let mut terms: Vec<_> = expanded
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .filter(|word| !KEYWORD_STOP_LIST.contains(&word.as_str()))
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+    terms.join(" ")
+}
+
 /// Extract lowercase terms from text, splitting camelCase and snake_case identifiers.
 ///
 /// Used by boost.rs to compare query terms against block names.

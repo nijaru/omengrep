@@ -1,17 +1,16 @@
 //! og search command: query or file-ref search with filters + output.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use og_core::output;
 use og_core::search;
-use og_core::types::{EXIT_MATCH, EXIT_NO_MATCH, FileRef, OutputFormat};
+use og_core::types::{BlockRef, EXIT_NO_MATCH, FileRef, OutputFormat};
 
 pub struct SearchParams<'a> {
-    pub query: Option<&'a str>,
-    pub path: Option<&'a Path>,
     pub num_results: usize,
     pub format: OutputFormat,
     pub quiet: bool,
@@ -24,24 +23,15 @@ pub struct SearchParams<'a> {
     pub highlight: bool,
 }
 
-pub fn run(params: &SearchParams<'_>) -> Result<()> {
-    let query = match params.query {
-        Some(q) => q,
-        None => bail!("No query provided. Run 'og --help' for usage."),
-    };
-
-    let filters = search::Filters::new(
-        params.file_types,
-        params.exclude,
-        params.code_only,
-        params.regex,
-    )?;
-
-    if let Some(file_ref) = search::parse_file_reference(query) {
-        return run_similar(file_ref, params, &filters);
+impl SearchParams<'_> {
+    fn filters(&self) -> Result<search::Filters> {
+        search::Filters::new(self.file_types, self.exclude, self.code_only, self.regex)
     }
+}
 
-    let path = params.path.unwrap_or(Path::new("."));
+pub fn run(query: &str, path: Option<&Path>, params: &SearchParams<'_>) -> Result<()> {
+    let filters = params.filters()?;
+    let path = path.unwrap_or(Path::new("."));
     let t0 = Instant::now();
     let (root, results, lexical_matched) = search::run_search(
         query,
@@ -54,7 +44,7 @@ pub fn run(params: &SearchParams<'_>) -> Result<()> {
     let search_time = t0.elapsed();
 
     if results.is_empty() {
-        no_match(params.format, params.quiet, "No results found");
+        return no_match(params.format, params.quiet, "No results found");
     }
 
     // Distinguish 'ranked matches' from 'semantic-only candidates': when
@@ -80,40 +70,44 @@ pub fn run(params: &SearchParams<'_>) -> Result<()> {
         eprintln!("{count} {word} ({:.2}s)", search_time.as_secs_f64());
     }
 
-    std::process::exit(EXIT_MATCH);
+    Ok(())
 }
 
-fn no_match(format: OutputFormat, quiet: bool, message: &str) -> ! {
+fn no_match(format: OutputFormat, quiet: bool, message: &str) -> Result<()> {
     if matches!(format, OutputFormat::Json | OutputFormat::NoContent) {
-        println!("[]");
+        writeln!(io::stdout().lock(), "[]")?;
     } else if !quiet {
         eprintln!("{message}");
     }
     std::process::exit(EXIT_NO_MATCH);
 }
 
-fn run_similar(
-    file_ref: FileRef,
+pub fn run_similar(
+    file_ref: &FileRef,
+    path: Option<&Path>,
     params: &SearchParams<'_>,
-    filters: &search::Filters,
 ) -> Result<()> {
+    let filters = params.filters()?;
     let t0 = Instant::now();
     let (root, results) = search::run_similar(
-        &file_ref,
-        params.path,
+        file_ref,
+        path,
         params.num_results,
         !params.no_semantic,
         params.quiet,
-        filters,
+        &filters,
     )?;
     let search_time = t0.elapsed();
 
     if results.is_empty() {
-        no_match(params.format, params.quiet, "No similar code found");
+        return no_match(params.format, params.quiet, "No similar code found");
     }
 
     let count = results.len();
-    let (_, _, name) = file_ref.parts();
+    let highlight = match &file_ref.block {
+        BlockRef::Name(name) if params.highlight => Some(name.as_str()),
+        _ => None,
+    };
     output::print_results(
         results,
         params.format,
@@ -121,7 +115,7 @@ fn run_similar(
         &root,
         params.context_lines,
         None,
-        params.highlight.then_some(name.unwrap_or("")),
+        highlight,
     )?;
 
     if !params.quiet && !matches!(params.format, OutputFormat::Json | OutputFormat::FilesOnly) {

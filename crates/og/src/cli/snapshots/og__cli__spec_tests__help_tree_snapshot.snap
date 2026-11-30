@@ -14,20 +14,20 @@ Commands:
   context  Show ranked files and symbols for compact code context
   model    Embedding model management
   outline  Show block structure of an indexed file
+  similar  Find code similar to an indexed block
   status   Show index status
   help     Print this message or the help of the given subcommand(s)
 
 Arguments:
-  [QUERY]  Search query or file reference (file#name, file:line)
-  [PATH]   Directory to search (default: current directory, or the reference's
-           index)
+  [QUERY]  Words or identifier to search for
+  [PATH]   Directory or file to search (default: current directory)
 
 Flags:
   -n <NUM_RESULTS>         Number of results
                            (default: 10)
   -j, --json               JSON output
   -l, --files-only         List files only
-      --no-content         JSON output without content field
+      --no-content         JSON output without source content
   -q, --quiet              Suppress progress
   -t, --type <TYPE>        Filter file types (py,js,ts)
       --exclude <EXCLUDE>  Exclude glob patterns
@@ -39,6 +39,33 @@ Flags:
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
   -V, --version            Print version
+
+=== og similar ===
+Find code similar to an indexed block
+
+Usage: og similar [FLAGS] <REFERENCE> [PATH]
+
+Arguments:
+  <REFERENCE>  Reference block as FILE:LINE (1-based) or FILE#NAME
+  [PATH]       Restrict matches to this file or directory (default: the
+               reference's index)
+
+Flags:
+  -n <NUM_RESULTS>         Number of results
+                           (default: 10)
+  -j, --json               JSON output
+  -l, --files-only         List files only
+      --no-content         JSON output without source content
+  -q, --quiet              Suppress progress
+  -t, --type <TYPE>        Filter file types (py,js,ts)
+      --exclude <EXCLUDE>  Exclude glob patterns
+      --code-only          Exclude docs (md, txt, rst)
+      --no-semantic        Keyword-only search (no embedding model)
+  -C, --context <CONTEXT>  Content preview lines (0 = none)
+                           (default: 5)
+  -e, --regex <REGEX>      Filter results by regex (applied to content and name)
+      --highlight          Highlight query-related tokens in terminal previews
+  -h, --help               Print help
 
 === og build ===
 Build or update index
