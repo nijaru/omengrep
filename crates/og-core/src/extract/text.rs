@@ -27,6 +27,37 @@ pub(super) fn fallback_passages(file: &str, source: &str) -> Vec<Block> {
     plain_passages(file, source, "file")
 }
 
+pub(super) fn append_gap(
+    blocks: &mut Vec<Block>,
+    file: &str,
+    source: &str,
+    bytes: Range<usize>,
+    line: usize,
+) {
+    let gap = &source[bytes.clone()];
+    let trimmed = gap.trim_start();
+    let leading = gap.len() - trimmed.len();
+    let trimmed = trimmed.trim_end();
+    // A leftover closing brace or separator isn't a useful search result on its own.
+    if trimmed
+        .trim_matches(|ch: char| ch.is_whitespace() || "{}()[];,".contains(ch))
+        .is_empty()
+    {
+        return;
+    }
+    let start = bytes.start + leading;
+    let line = line + gap[..leading].bytes().filter(|&ch| ch == b'\n').count();
+    append_passages(
+        blocks,
+        file,
+        source,
+        start..start + trimmed.len(),
+        line,
+        filename(file),
+        "file",
+    );
+}
+
 fn plain_passages(file: &str, source: &str, kind: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     append_passages(

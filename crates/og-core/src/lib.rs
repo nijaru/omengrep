@@ -22,6 +22,7 @@ pub mod model;
 pub mod output;
 pub mod retrieve;
 pub mod scan;
+mod scope_sql;
 pub mod search;
 pub mod synonyms;
 pub mod tokenize;

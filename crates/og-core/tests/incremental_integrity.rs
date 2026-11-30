@@ -157,28 +157,30 @@ fn staging_leftovers_are_cleaned_on_next_build() {
     assert!(Index::open(root).is_ok(), "index remains readable");
 }
 
+#[derive(Default)]
+struct CountingEmbedder {
+    inner: DeterministicEmbedder,
+    calls: std::sync::atomic::AtomicUsize,
+    fail: bool,
+}
+
+impl Embedder for CountingEmbedder {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+    fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(!self.fail, "test embedding failure");
+        self.calls
+            .fetch_add(texts.len(), std::sync::atomic::Ordering::Relaxed);
+        self.inner.embed(texts)
+    }
+}
+
 #[test]
 fn rebuild_only_embeds_changed_sources() {
-    #[derive(Default)]
-    struct CountingEmbedder {
-        inner: DeterministicEmbedder,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Embedder for CountingEmbedder {
-        fn id(&self) -> &str {
-            self.inner.id()
-        }
-        fn dims(&self) -> usize {
-            self.inner.dims()
-        }
-        fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
-            self.calls
-                .fetch_add(texts.len(), std::sync::atomic::Ordering::Relaxed);
-            self.inner.embed(texts)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(&root.join("a.rs"), "fn first() {}\n");
@@ -239,36 +241,25 @@ fn freshness_tracks_text_binary_transitions() {
 
 #[cfg(unix)]
 #[test]
-fn refresh_reads_changed_sources_without_rereading_unchanged_ones() {
+fn unreadable_changed_source_does_not_replace_the_generation() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let stable = root.join("stable.rs");
     let edited = root.join("edited.rs");
-    write(&stable, "fn preserved_symbol() {}\n");
     write(&edited, "fn old_symbol() {}\n");
     build(root);
+    let original = Index::open(root).unwrap();
+    write(&edited, "fn changed_symbol() {}\n");
 
     let chmod =
-        |mode| std::fs::set_permissions(&stable, std::fs::Permissions::from_mode(mode)).unwrap();
+        |mode| std::fs::set_permissions(&edited, std::fs::Permissions::from_mode(mode)).unwrap();
     chmod(0o000);
-    if std::fs::File::open(&stable).is_ok() {
+    if std::fs::File::open(&edited).is_ok() {
         // Privileged CI users can bypass permission checks.
         chmod(0o600);
         return;
     }
-    write(&edited, "fn new_updated_symbol() {}\n");
-    let refreshed = index::open_fresh(root, true).unwrap();
-    assert_eq!(refreshed.manifest.files, 2);
-    for name in ["preserved_symbol", "new_updated_symbol"] {
-        let hits = retrieve::search(&refreshed, name, 1, false).unwrap();
-        assert_eq!(hits[0].name, name);
-    }
-
-    chmod(0o600);
-    write(&stable, "fn changed_preserved_symbol() {}\n");
-    chmod(0o000);
     let failed = index::open_fresh(root, true);
     chmod(0o600);
     assert!(
@@ -277,8 +268,59 @@ fn refresh_reads_changed_sources_without_rereading_unchanged_ones() {
     );
     assert_eq!(
         Index::open(root).unwrap().generation_dir(),
-        refreshed.generation_dir()
+        original.generation_dir()
     );
+}
+
+#[test]
+fn semantic_build_backfills_lexical_changes_without_reembedding_unchanged_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("a.rs"), "fn alpha() {}\n");
+    write(&root.join("b.rs"), "fn beta() {}\n");
+    let mut model = CountingEmbedder::default();
+    index::build_lexical(root, true, Incremental::Auto).unwrap();
+    let lexical = Index::open(root).unwrap();
+    assert_eq!(lexical.manifest.pending_blocks, 2);
+    assert!(lexical.manifest.model_id.is_empty());
+    index::build(root, &model, true).unwrap();
+    let ready = Index::open(root).unwrap();
+    assert_eq!(ready.manifest.pending_blocks, 0);
+    assert!(!ready.vectors.is_empty());
+
+    write(&root.join("b.rs"), "fn beta_updated() {}\n");
+    let partial = index::open_fresh(root, true).unwrap();
+    assert_eq!(partial.manifest.pending_blocks, 1);
+    assert_eq!(partial.manifest.model_id, ready.manifest.model_id);
+    // The unchanged vector remains in the partially updated generation.
+    let q = model
+        .inner
+        .embed(&["function alpha\nfn alpha() {}"])
+        .unwrap();
+    assert_eq!(
+        ready.vectors.top_k(&q[0], 1),
+        partial.vectors.top_k(&q[0], 1)
+    );
+    model.fail = true;
+    assert!(index::build(root, &model, true).is_err());
+    let current = Index::open(root).unwrap();
+    assert_eq!(current.generation_dir(), partial.generation_dir());
+    assert_eq!(
+        retrieve::search(&current, "beta_updated", 1, false).unwrap()[0].name,
+        "beta_updated"
+    );
+
+    model.fail = false;
+    *model.calls.get_mut() = 0;
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 1);
+    let final_index = Index::open(root).unwrap();
+    assert_eq!(final_index.manifest.pending_blocks, 0);
+    let q = model
+        .embed(&["function beta_updated\nfn beta_updated() {}"])
+        .unwrap();
+    let hits = final_index.vectors.top_k(&q[0], 1);
+    assert!(hits[0].1 > 0.99, "updated row must be embedded");
 }
 
 fn index_dir_generation(root: &Path) -> String {

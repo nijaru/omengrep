@@ -22,7 +22,7 @@ use crate::catalog;
 use crate::manifest::{MANIFEST_VERSION, Manifest};
 use crate::model::Embedder;
 use crate::scan;
-use crate::types::{Block, IndexStats};
+use crate::types::IndexStats;
 use crate::vectors::{VectorStore, VectorWriter};
 
 pub const INDEX_DIR: &str = ".og";
@@ -35,6 +35,7 @@ const FIRST_SEARCH_BUDGET: scan::Budget = scan::Budget {
 /// A published, opened index generation ready for search.
 pub struct Index {
     dir: PathBuf,
+    query_model: Option<Box<dyn Embedder>>,
     pub manifest: Manifest,
     pub conn: rusqlite::Connection,
     pub vectors: VectorStore,
@@ -75,19 +76,53 @@ impl Index {
             manifest.schema_version
         );
         let conn = catalog::open_readonly(&dir.join("catalog.sqlite"))?;
-        let vectors = VectorStore::open(&dir.join("vectors-000.bin"), manifest.dims)?;
-        let last_id: i64 =
-            conn.query_row("SELECT coalesce(max(id), 0) FROM blocks", [], |r| r.get(0))?;
         anyhow::ensure!(
-            vectors.len() as i64 >= last_id,
-            "vector store is missing rows"
+            manifest.pending_blocks <= manifest.blocks
+                && (manifest.dims == 0) == manifest.model_id.is_empty()
+                && (manifest.dims != 0 || manifest.pending_blocks == manifest.blocks),
+            "invalid vector metadata"
         );
+        let vectors = if manifest.dims == 0 {
+            VectorStore::empty()
+        } else {
+            let vectors = VectorStore::open(&dir.join("vectors-000.bin"), manifest.dims)?;
+            let sql = if manifest.pending_blocks == 0 {
+                "SELECT coalesce(max(id), 0) FROM blocks"
+            } else {
+                "SELECT coalesce(max(id), 0) FROM blocks WHERE vector_pending = 0"
+            };
+            let last_id: i64 = conn.query_row(sql, [], |r| r.get(0))?;
+            anyhow::ensure!(
+                vectors.len() as i64 >= last_id,
+                "vector store is missing rows"
+            );
+            vectors
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
+            query_model: None,
             manifest,
             conn,
             vectors,
         })
+    }
+
+    pub(crate) fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        let temporary;
+        let model = if let Some(model) = &self.query_model {
+            model
+        } else {
+            temporary = crate::model::embedder_for(&self.manifest.model_id)?;
+            &temporary
+        };
+        anyhow::ensure!(
+            model.dims() == self.vectors.dims(),
+            "model/vector dimension mismatch"
+        );
+        model
+            .embed(&[query])?
+            .pop()
+            .context("model returned no query embedding")
     }
 
     pub fn generation_dir(&self) -> &Path {
@@ -165,9 +200,9 @@ pub fn find_index_root(start: &Path) -> (PathBuf, bool) {
 /// - No previous generation, model identity change, or schema change:
 ///   full build into a fresh staging dir.
 /// - Otherwise: copy the previous generation's catalog + sidecar as the
-///   staging base, diff per-file fingerprints (size/mtime), re-embed and
-///   re-extract only changed files, delete vanished files' blocks (zeroed
-///   vector rows), republish under a content+identity derived name.
+///   staging base, diff file fingerprints, re-extract changed files and
+///   embed pending blocks. Delete vanished files' blocks (zero their vector
+///   rows), then republish under a content- and model-derived name.
 pub fn build(root: &Path, embedder: &dyn Embedder, quiet: bool) -> Result<IndexStats> {
     build_with(root, embedder, quiet, Incremental::Auto)
 }
@@ -187,6 +222,21 @@ pub fn build_with(
     quiet: bool,
     mode: Incremental,
 ) -> Result<IndexStats> {
+    build_with_model(root, Some(embedder), quiet, mode)
+}
+
+/// Refresh the catalog without loading a model. Missing vectors can be
+/// backfilled from this snapshot when semantic search is requested.
+pub fn build_lexical(root: &Path, quiet: bool, mode: Incremental) -> Result<IndexStats> {
+    build_with_model(root, None, quiet, mode)
+}
+
+fn build_with_model(
+    root: &Path,
+    embedder: Option<&dyn Embedder>,
+    quiet: bool,
+    mode: Incremental,
+) -> Result<IndexStats> {
     // Refuse to build against a nonexistent root: canonicalize() would
     // silently fall back to the raw path and create_dir_all would mint
     // the directory (plus an index inside it) from a typo.
@@ -200,8 +250,11 @@ pub fn build_with(
     let base = if mode == Incremental::Auto {
         previous.as_ref().and_then(|name| {
             let idx = Index::open_generation(&og_dir.join("generations").join(name)).ok()?;
-            (idx.manifest.model_id == embedder.id() && idx.manifest.dims == embedder.dims())
-                .then_some(idx)
+            (idx.manifest.dims == 0
+                || embedder.is_none_or(|model| {
+                    idx.manifest.model_id == model.id() && idx.manifest.dims == model.dims()
+                }))
+            .then_some(idx)
         })
     } else {
         None
@@ -230,7 +283,7 @@ fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
 /// its parent. Refuse oversized requests before taking the writer lock
 /// or loading the model. An empty directory needs neither an index nor a
 /// model.
-pub(crate) fn open_on_demand(root: &Path, quiet: bool) -> Result<Option<Index>> {
+pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result<Option<Index>> {
     anyhow::ensure!(
         root.is_dir(),
         "No index found for {}; search a directory or run 'og build <directory>'",
@@ -266,14 +319,16 @@ pub(crate) fn open_on_demand(root: &Path, quiet: bool) -> Result<Option<Index>> 
     if og_dir.join("CURRENT").try_exists()? {
         drop(changes);
         drop(lock);
-        return open_fresh(root, quiet).map(Some);
+        return open_for_search(root, quiet, semantic).map(Some);
     }
     if !quiet {
         eprintln!("Building index for {} (first search)", root.display());
     }
-    let embedder = crate::model::default_embedder()?;
-    publish(root, None, changes, embedder.as_ref(), quiet)?;
-    Index::open(root).map(Some)
+    let model = semantic.then(crate::model::default_embedder).transpose()?;
+    publish(root, None, changes, model.as_deref(), quiet)?;
+    let mut index = Index::open(root)?;
+    index.query_model = model;
+    Ok(Some(index))
 }
 
 /// Apply changes against their base while the caller holds the writer lock.
@@ -281,7 +336,7 @@ fn publish(
     root: &Path,
     base: Option<Index>,
     changes: scan::Changes,
-    embedder: &dyn Embedder,
+    embedder: Option<&dyn Embedder>,
     quiet: bool,
 ) -> Result<IndexStats> {
     let og_dir = root.join(INDEX_DIR);
@@ -300,6 +355,7 @@ fn publish(
     }
     if let Some(idx) = &base
         && changes.is_empty()
+        && !needs_vectors(idx, embedder.is_some())
     {
         if !quiet {
             eprintln!("Index up to date");
@@ -312,12 +368,22 @@ fn publish(
         ..
     } = changes;
 
-    let dims = embedder.dims();
+    let dims = embedder.map_or_else(
+        || base.as_ref().map_or(0, |idx| idx.manifest.dims),
+        Embedder::dims,
+    );
+    let model_id = embedder.map_or_else(
+        || {
+            base.as_ref()
+                .map_or_else(String::new, |idx| idx.manifest.model_id.clone())
+        },
+        |model| model.id().to_string(),
+    );
     let t0 = std::time::Instant::now();
     std::fs::create_dir(&staging)?;
     let catalog_path = staging.join("catalog.sqlite");
     let vectors_path = staging.join("vectors-000.bin");
-    let (conn, mut vectors) = if let Some(base) = base {
+    if let Some(base) = &base {
         if !quiet {
             eprintln!(
                 "Updating {} changed, {} removed",
@@ -326,24 +392,36 @@ fn publish(
             );
         }
         std::fs::copy(base.dir.join("catalog.sqlite"), &catalog_path)?;
-        std::fs::copy(base.dir.join("vectors-000.bin"), &vectors_path)?;
-        (
-            catalog::open(&catalog_path)?,
-            VectorWriter::open_existing(&vectors_path, dims)?,
-        )
-    } else {
-        let conn = catalog::open(&catalog_path)?;
+    }
+    let conn = catalog::open(&catalog_path)?;
+    if base.is_none() {
         catalog::init_schema(&conn)?;
-        (conn, VectorWriter::create(&vectors_path, dims)?)
+    }
+    let mut vectors = if let Some(base) = base.filter(|idx| idx.manifest.dims != 0) {
+        std::fs::copy(base.dir.join("vectors-000.bin"), &vectors_path)?;
+        Some(VectorWriter::open_existing(&vectors_path, dims)?)
+    } else if dims != 0 {
+        Some(VectorWriter::create(&vectors_path, dims)?)
+    } else {
+        None
     };
 
     deleted.sort_unstable();
     for path in deleted {
-        vectors.zero_rows(&catalog::delete_file(&conn, &path)?)?;
+        remove_file(&conn, vectors.as_mut(), &path)?;
     }
-    store_files(&conn, &mut vectors, changed, embedder)?;
-    vectors.finish()?;
-
+    store_files(&conn, vectors.as_mut(), changed)?;
+    if let (Some(model), Some(vectors)) = (embedder, vectors.as_mut()) {
+        embed_pending(&conn, vectors, model)?;
+    }
+    if let Some(vectors) = vectors {
+        vectors.finish()?;
+    }
+    let pending_blocks = conn.query_row(
+        "SELECT count(*) FROM blocks WHERE vector_pending = 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
     let stats = stats_from_conn(&conn)?;
     let content_hash = compute_content_hash(&conn)?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
@@ -363,10 +441,11 @@ fn publish(
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         root: root.to_string_lossy().into_owned(),
-        model_id: embedder.id().to_string(),
+        model_id,
         dims,
         schema_version: catalog::SCHEMA_VERSION,
         blocks: stats.blocks,
+        pending_blocks,
         files: stats.files,
         built_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -382,8 +461,12 @@ fn publish(
     // Reuse identical readable snapshots. Repair under a different
     // directory name rather than removing a directory CURRENT may name.
     let name_input = format!(
-        "{}\x1f{}\x1f{}\x1f{}",
-        manifest.content_hash, manifest.model_id, manifest.schema_version, manifest.dims
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        manifest.content_hash,
+        manifest.model_id,
+        manifest.schema_version,
+        manifest.dims,
+        pending_blocks
     );
     let gen_hex = blake3::hash(name_input.as_bytes()).to_hex().to_string();
     let base_name = format!("g-{}", &gen_hex[..12]);
@@ -398,6 +481,7 @@ fn publish(
             && idx.manifest.content_hash == manifest.content_hash
             && idx.manifest.model_id == manifest.model_id
             && idx.manifest.dims == manifest.dims
+            && idx.manifest.pending_blocks == pending_blocks
         {
             std::fs::remove_dir_all(&staging)?;
             break;
@@ -421,17 +505,25 @@ fn publish(
     Ok(stats)
 }
 
-/// Open a generation for a read command, refreshing it if necessary.
+/// Open a generation for catalog-only commands, refreshing without a model.
 /// A warm search does not take the writer lock. The optimistic diff is
 /// reusable only if its generation is still current and we did not wait
 /// behind a competing writer.
 pub fn open_fresh(index_root: &Path, quiet: bool) -> Result<Index> {
+    open_for_search(index_root, quiet, false)
+}
+
+pub(crate) fn open_for_search(index_root: &Path, quiet: bool, semantic: bool) -> Result<Index> {
     let idx = Index::open(index_root)?;
     let changes = source_plan(index_root, Some(&idx))?.load()?;
-    if changes.is_empty() {
+    if changes.is_empty() && !needs_vectors(&idx, semantic) {
         return Ok(idx);
     }
-    refresh(index_root, idx, changes, quiet)
+    refresh(index_root, idx, changes, quiet, semantic)
+}
+
+fn needs_vectors(index: &Index, semantic: bool) -> bool {
+    semantic && index.manifest.pending_blocks != 0
 }
 
 fn refresh(
@@ -439,6 +531,7 @@ fn refresh(
     mut idx: Index,
     mut changes: scan::Changes,
     quiet: bool,
+    semantic: bool,
 ) -> Result<Index> {
     let og_dir = index_root.join(INDEX_DIR);
     let lock = open_writer_lock(&og_dir)?;
@@ -458,20 +551,29 @@ fn refresh(
     {
         idx = Index::open(index_root)?;
         changes = source_plan(index_root, Some(&idx))?.load()?;
-        if changes.is_empty() {
+        if changes.is_empty() && !needs_vectors(&idx, semantic) {
             return Ok(idx);
         }
     }
-    let embedder = crate::model::embedder_for(&idx.manifest.model_id)?;
-    anyhow::ensure!(
-        embedder.dims() == idx.manifest.dims,
-        "index model dimension mismatch — run 'og build --force'"
-    );
-    publish(index_root, Some(idx), changes, embedder.as_ref(), quiet)?;
+    let model = if !semantic {
+        None
+    } else if idx.manifest.dims == 0 {
+        Some(crate::model::default_embedder()?)
+    } else {
+        let model = crate::model::embedder_for(&idx.manifest.model_id)?;
+        anyhow::ensure!(
+            model.dims() == idx.manifest.dims,
+            "index model dimension mismatch — run 'og build --force'"
+        );
+        Some(model)
+    };
+    publish(index_root, Some(idx), changes, model.as_deref(), quiet)?;
     if !quiet {
         eprintln!("Index updated");
     }
-    Index::open(index_root)
+    let mut index = Index::open(index_root)?;
+    index.query_model = model;
+    Ok(index)
 }
 
 /// Current generation dir name, if any.
@@ -484,9 +586,8 @@ fn current_generation(og_dir: &Path) -> Option<String> {
 
 fn store_files(
     conn: &rusqlite::Connection,
-    vectors: &mut VectorWriter,
+    mut vectors: Option<&mut VectorWriter>,
     mut files: Vec<scan::SourceFile>,
-    embedder: &dyn Embedder,
 ) -> Result<()> {
     // Stable insertion order makes score ties reproducible across fresh builds.
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -496,26 +597,74 @@ fn store_files(
             let blocks = extractor
                 .extract(&file.path, &file.source)
                 .with_context(|| format!("extracting {}", file.path))?;
-            let size = file.source.len() as i64;
             let hash = blake3::hash(file.source.as_bytes()).to_hex().to_string();
-            Ok::<_, anyhow::Error>((file.path, size, file.mtime, hash, blocks))
+            Ok::<_, anyhow::Error>((file.path, file.fingerprint, hash, blocks))
         })
         .collect();
     for result in parsed {
-        let (path, size, mtime, hash, blocks) = result?;
-        let texts: Vec<_> = blocks.iter().map(Block::embedding_text).collect();
-        let refs: Vec<_> = texts.iter().map(String::as_str).collect();
-        let embeddings = embedder.embed(&refs)?;
-        anyhow::ensure!(
-            blocks.len() == embeddings.len(),
-            "wrong embedding count for {path}"
-        );
-        vectors.zero_rows(&catalog::delete_file(conn, &path)?)?;
-        let rowids = catalog::insert_file(conn, &path, size, mtime, &hash, &blocks)?;
-        for (id, vector) in rowids.into_iter().zip(embeddings) {
-            vectors.write_at(id, &vector)?;
+        let (path, fingerprint, hash, blocks) = result?;
+        remove_file(conn, vectors.as_deref_mut(), &path)?;
+        catalog::insert_file(conn, &path, fingerprint, &hash, &blocks)?;
+    }
+    Ok(())
+}
+
+fn remove_file(
+    conn: &rusqlite::Connection,
+    vectors: Option<&mut VectorWriter>,
+    path: &str,
+) -> Result<()> {
+    let deleted = catalog::delete_file(conn, path)?;
+    if let Some(vectors) = vectors {
+        vectors.zero_rows(&deleted)?;
+    }
+    Ok(())
+}
+
+/// Pending rows and their source are in the staging catalog. Backfill in
+/// bounded batches; no source reread or replacement of existing vectors.
+fn embed_pending(
+    conn: &rusqlite::Connection,
+    vectors: &mut VectorWriter,
+    model: &dyn Embedder,
+) -> Result<()> {
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, block_type, name, content FROM blocks WHERE vector_pending = 1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        loop {
+            let mut ids = Vec::with_capacity(32);
+            let mut texts = Vec::with_capacity(32);
+            while ids.len() < 32
+                && let Some(row) = rows.next()?
+            {
+                ids.push(row.get::<_, i64>(0)?);
+                texts.push(format!(
+                    "{} {}\n{}",
+                    row.get_ref(1)?.as_str()?,
+                    row.get_ref(2)?.as_str()?,
+                    row.get_ref(3)?.as_str()?
+                ));
+            }
+            if ids.is_empty() {
+                break;
+            }
+            let input: Vec<_> = texts.iter().map(String::as_str).collect();
+            let embeddings = model.embed(&input)?;
+            anyhow::ensure!(
+                ids.len() == embeddings.len(),
+                "model returned the wrong number of embeddings"
+            );
+            for (id, vector) in ids.into_iter().zip(embeddings) {
+                vectors.write_at(id, &vector)?;
+            }
         }
     }
+    conn.execute(
+        "UPDATE blocks SET vector_pending = 0 WHERE vector_pending = 1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -529,14 +678,16 @@ fn stats_from_conn(conn: &rusqlite::Connection) -> Result<IndexStats> {
 
 fn compute_content_hash(conn: &rusqlite::Connection) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    let mut stmt = conn.prepare("SELECT path, size, mtime, hash FROM files ORDER BY path")?;
+    let mut stmt =
+        conn.prepare("SELECT path, size, mtime, ctime, hash FROM files ORDER BY path")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let f: String = row.get(0)?;
         let s: i64 = row.get(1)?;
         let m: i64 = row.get(2)?;
-        let h: String = row.get(3)?;
-        hasher.update(format!("{f}\x1f{s}\x1f{m}\x1f{h}\n").as_bytes());
+        let c: i64 = row.get(3)?;
+        let h: String = row.get(4)?;
+        hasher.update(format!("{f}\x1f{s}\x1f{m}\x1f{c}\x1f{h}\n").as_bytes());
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -588,7 +739,7 @@ mod tests {
         build(root, &model, true).unwrap();
         let current = Index::open(root).unwrap();
         assert_ne!(original.generation_dir(), current.generation_dir());
-        let refreshed = refresh(root, original, pending, true).unwrap();
+        let refreshed = refresh(root, original, pending, true, false).unwrap();
         assert_eq!(refreshed.generation_dir(), current.generation_dir());
         let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
         assert_eq!(hits[0].name, "published_later");

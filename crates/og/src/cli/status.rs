@@ -48,8 +48,18 @@ pub fn run(path: &Path) -> Result<()> {
     println!("Status:       {}", freshness);
     println!("Files:         {}", m.files);
     println!("Blocks:        {}", m.blocks);
-    println!("Model:         {}", m.model_id);
-    println!("Dimensions:    {}", m.dims);
+    if m.model_id.is_empty() {
+        println!("Model:         none (lexical index)");
+    } else {
+        println!("Model:         {}", m.model_id);
+        println!("Dimensions:    {}", m.dims);
+    }
+    if m.pending_blocks > 0 {
+        println!(
+            "Vectors:       {} pending (built on semantic search)",
+            m.pending_blocks
+        );
+    }
     Ok(())
 }
 

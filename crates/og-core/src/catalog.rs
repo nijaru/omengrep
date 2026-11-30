@@ -6,11 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
+use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 3 rebuilds text passages with source coordinates and full fallback coverage.
-pub const SCHEMA_VERSION: i64 = 3;
+/// Version 4 adds change timestamps, pending vectors, and source-span keys.
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -28,8 +29,8 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     // Opening a missing file must not create it, and an empty or unrelated
     // SQLite database must not pass the generation's health check.
     for sql in [
-        "SELECT path, size, mtime, hash FROM files LIMIT 0",
-        "SELECT id, file, block_type, name, start_line, end_line, content, skeleton FROM blocks LIMIT 0",
+        "SELECT path, size, mtime, ctime, hash FROM files LIMIT 0",
+        "SELECT id, file, block_type, name, start_line, end_line, content, skeleton, vector_pending FROM blocks LIMIT 0",
         "SELECT rowid FROM block_fts WHERE block_fts MATCH 'check' LIMIT 0",
         "SELECT rowid FROM block_trigram WHERE block_trigram MATCH 'check' LIMIT 0",
     ] {
@@ -46,6 +47,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             path TEXT PRIMARY KEY,          -- relative to index root
             size INTEGER NOT NULL,
             mtime INTEGER NOT NULL,
+            ctime INTEGER NOT NULL,
             hash TEXT NOT NULL
         );
 
@@ -58,10 +60,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL,
             content TEXT NOT NULL,
-            skeleton TEXT NOT NULL
+            skeleton TEXT NOT NULL,
+            vector_pending INTEGER NOT NULL DEFAULT 1 CHECK(vector_pending IN (0, 1))
         );
 
         CREATE INDEX IF NOT EXISTS idx_blocks_file ON blocks(file);
+        CREATE INDEX IF NOT EXISTS idx_pending_vectors ON blocks(id) WHERE vector_pending = 1;
 
         -- FTS5 with identifier splitting: search terms channel.
         -- split_identifiers appends camelCase/snake_case splits so
@@ -90,21 +94,24 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Path -> (size, mtime) for every indexed file (incremental diff input).
-pub fn file_fingerprints(
+/// File metadata for the incremental diff.
+pub(crate) fn file_fingerprints(
     conn: &Connection,
-) -> Result<std::collections::HashMap<String, (i64, i64)>> {
-    let mut stmt = conn.prepare("SELECT path, size, mtime FROM files")?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().map(|(p, s, m)| (p, (s, m))).collect())
+) -> Result<std::collections::HashMap<String, Fingerprint>> {
+    let mut stmt = conn.prepare("SELECT path, size, mtime, ctime FROM files")?;
+    let mut result = std::collections::HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        result.insert(
+            row.get(0)?,
+            Fingerprint {
+                size: row.get(1)?,
+                mtime: row.get(2)?,
+                ctime: row.get(3)?,
+            },
+        );
+    }
+    Ok(result)
 }
 
 /// Remove a file and all its blocks. Returns the deleted block rowids so the
@@ -144,37 +151,26 @@ pub fn count_files(conn: &Connection) -> Result<usize> {
     Ok(conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))? as usize)
 }
 
-/// Insert a file and its blocks in one transaction. Returns the rowids
-/// SQLite assigned, in block order (vector rows must be written at these
-/// exact positions — SQLite may reuse a freed max rowid).
-pub fn insert_file(
+/// Insert a file and its blocks, initially with vectors pending.
+pub(crate) fn insert_file(
     conn: &Connection,
     rel_path: &str,
-    size: i64,
-    mtime: i64,
+    fingerprint: Fingerprint,
     hash: &str,
     blocks: &[Block],
-) -> Result<Vec<i64>> {
+) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let rowids = insert_file_inner(&tx, rel_path, size, mtime, hash, blocks)?;
-    tx.commit()?;
-    Ok(rowids)
-}
-
-fn insert_file_inner(
-    tx: &rusqlite::Transaction<'_>,
-    rel_path: &str,
-    size: i64,
-    mtime: i64,
-    hash: &str,
-    blocks: &[Block],
-) -> Result<Vec<i64>> {
     tx.execute(
-        "INSERT INTO files(path, size, mtime, hash) VALUES (?1, ?2, ?3, ?4)",
-        params![rel_path, size, mtime, hash],
+        "INSERT INTO files(path, size, mtime, ctime, hash) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rel_path,
+            fingerprint.size,
+            fingerprint.mtime,
+            fingerprint.ctime,
+            hash
+        ],
     )?;
 
-    let mut rowids = Vec::with_capacity(blocks.len());
     for block in blocks {
         let searchable = crate::tokenize::split_identifiers(&block.embedding_text());
         tx.execute(
@@ -192,7 +188,6 @@ fn insert_file_inner(
             ],
         )?;
         let block_id = tx.last_insert_rowid();
-        rowids.push(block_id);
 
         // FTS rowid = block rowid: deletes are O(log n) keyed lookups.
         tx.execute(
@@ -205,5 +200,6 @@ fn insert_file_inner(
         )?;
     }
 
-    Ok(rowids)
+    tx.commit()?;
+    Ok(())
 }

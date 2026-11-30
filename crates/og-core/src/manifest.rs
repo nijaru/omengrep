@@ -15,14 +15,17 @@ pub struct Manifest {
     pub version: i64,
     /// Index root this generation indexes (absolute, canonical).
     pub root: String,
-    /// Embedder identity (model id). Rebuild if it differs.
+    /// Embedder identity, or empty before the first semantic build.
     pub model_id: String,
     /// Embedding dimensions.
     pub dims: usize,
     /// Catalog schema version.
     pub schema_version: i64,
-    /// Blocks in this generation (== vector rows).
+    /// Catalog blocks in this generation.
     pub blocks: usize,
+    /// Blocks that need vectors before the semantic channel can run.
+    #[serde(default)]
+    pub pending_blocks: usize,
     /// Files indexed.
     pub files: usize,
     /// Build timestamp (unix secs).

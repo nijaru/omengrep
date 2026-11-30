@@ -6,9 +6,8 @@
 //!   with bm25 ranking — the mem dogfood lesson (fix 08e9fe4): partial
 //!   term matches must rank, not AND-filter to zero.
 //! - trigram: `block_trigram` MATCH for substring identifier hits.
-//! - vector: exact cosine scan joined by rank. Participates whenever the
-//!   pinned model covers all indexed blocks (always true in the slice:
-//!   full rebuild embeds every block).
+//! - vector: exact cosine scan joined by rank. Semantic queries require a
+//!   complete vector store in the pinned model's space.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -17,6 +16,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::index::Index;
+use crate::scope_sql::PathScope;
 use crate::search::{Filters, Scope};
 use crate::types::SearchResult;
 
@@ -201,12 +201,34 @@ impl Candidates {
         let only = if matches!(scope, Scope::All) && filters.is_empty() {
             None
         } else {
+            let sql_scope = match scope {
+                Scope::All => Some(PathScope::All),
+                Scope::File(path) => path.to_str().map(PathScope::File),
+                Scope::Directory(path) => path.to_str().map(|prefix| PathScope::Tree {
+                    prefix,
+                    separator: std::path::MAIN_SEPARATOR as u8,
+                }),
+            };
+            let Some(sql_scope) = sql_scope else {
+                // The catalog stores UTF-8 paths; none can match a non-UTF-8 scope.
+                return Ok(Self {
+                    only: Some(HashSet::new()),
+                    except,
+                });
+            };
+            let content = if filters.regex.is_some() {
+                "content"
+            } else {
+                "NULL"
+            };
+            let projection = format!("id, file, name, {content}");
+            let (sql, args) = sql_scope.select(&projection, "blocks", "file", "");
             let mut ids = HashSet::new();
-            let mut stmt =
-                conn.prepare("SELECT id, file, name, CASE WHEN ?1 THEN content END FROM blocks")?;
-            let mut rows = stmt.query([filters.regex.is_some()])?;
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
             while let Some(row) = rows.next()? {
                 let file = Path::new(row.get_ref(1)?.as_str()?);
+                // Keep the Path check as the final authority after comparing stored text.
                 if !scope.contains(file) || !filters.matches_file(file) {
                     continue;
                 }
@@ -324,8 +346,30 @@ fn fts_search(
     k: usize,
     eligible: &Candidates,
 ) -> Result<Channel> {
-    // LIMIT must count eligible hits, not rank positions in the whole
-    // index. Retain the SQLite limit for unfiltered searches.
+    // For a narrow scope, let FTS5 intersect MATCH with the eligible rowids
+    // before ranking. Broader filters still stream ranked hits, applying the
+    // limit only after filtering. BM25 uses the same corpus in either case.
+    const MAX_FTS_ROWID_PROBES: usize = 64;
+    if let Some(ids) = &eligible.only
+        && ids.len() <= MAX_FTS_ROWID_PROBES
+    {
+        let ids: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != eligible.except)
+            .collect();
+        let sql = format!(
+            "SELECT rowid, bm25({table}) AS score FROM {table}
+             WHERE {table} MATCH ?1 AND rowid IN (SELECT value FROM json_each(?2))
+             ORDER BY score, rowid LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params![query, serde_json::to_string(&ids)?, k as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    }
     let sql = format!(
         "SELECT rowid, bm25({table}) AS score FROM {table}
                        WHERE {table} MATCH ?1 ORDER BY score, rowid LIMIT ?2"
@@ -353,18 +397,17 @@ fn fts_search(
 /// pinned identity — never a default — so query and index vectors live in
 /// the same space.
 fn vector_search(index: &Index, query: &str, k: usize, eligible: &Candidates) -> Result<Channel> {
+    anyhow::ensure!(
+        index.manifest.pending_blocks == 0,
+        "index vectors are pending — run 'og build' before direct semantic retrieval"
+    );
     if index.vectors.is_empty() {
         return Ok(Vec::new());
     }
-    let embedder = crate::model::embedder_for(&index.manifest.model_id)?;
-    anyhow::ensure!(
-        embedder.dims() == index.vectors.dims(),
-        "model/vector dimension mismatch"
-    );
-    let embedded = embedder.embed(&[query])?;
+    let embedded = index.embed_query(query)?;
     Ok(index
         .vectors
-        .top_k_where(&embedded[0], k, |id| eligible.contains(id)))
+        .top_k_where(&embedded, k, |id| eligible.contains(id)))
 }
 
 // --- hydration ---
@@ -438,6 +481,80 @@ fn resolve_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidates_restrict_scope_and_apply_filters() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        crate::catalog::init_schema(&conn)?;
+        let base = Path::new("D_%ir");
+        let target = base.join("a.rs");
+        let paths = [
+            (target.clone(), "needle", ""),
+            (base.join("nested").join("b.rs"), "other", "needle"),
+            (Path::new("d_%ir").join("a.rs"), "needle", ""),
+            (Path::new("D_%ir-extra").join("a.rs"), "needle", ""),
+            (base.join("skip.rs"), "needle", ""),
+            (base.join("c.md"), "needle", ""),
+            (base.join("d.rs"), "other", ""),
+            (base.join("A.rs"), "needle", ""),
+            (Path::new("D_Xir").join("a.rs"), "needle", ""),
+        ];
+        for (i, (path, name, content)) in paths.iter().enumerate() {
+            let path = path.to_str().unwrap();
+            conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
+            conn.execute(
+                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, ?5, '', 1)",
+                rusqlite::params![i as i64 + 1, i.to_string(), path, name, content],
+            )?;
+        }
+        let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, Some("needle"))?;
+        let directory = Scope::Directory(base.to_path_buf());
+        let candidates = Candidates::new(&conn, &filters, &directory, Some(8))?;
+        let ids: Vec<_> = (1..=paths.len() as i64)
+            .filter(|&id| candidates.contains(id))
+            .collect();
+        assert_eq!(ids, [1, 2]);
+
+        let file = Scope::File(target);
+        let candidates = Candidates::new(&conn, &Filters::default(), &file, None)?;
+        assert_eq!(candidates.only, Some(HashSet::from([1])));
+        let candidates = Candidates::new(&conn, &filters, &Scope::All, None)?;
+        assert_eq!(candidates.only, Some(HashSet::from([1, 2, 3, 4, 8, 9])));
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_fts_search_keeps_corpus_scores_and_filters_before_limit() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE terms USING fts5(text);
+             INSERT INTO terms VALUES ('needle needle needle'), ('needle'),
+                                      ('needle'), ('unrelated');",
+        )?;
+        let all = fts_search(
+            &conn,
+            "terms",
+            "needle",
+            3,
+            &Candidates {
+                only: None,
+                except: None,
+            },
+        )?;
+        assert_eq!(all.iter().map(|hit| hit.0).collect::<Vec<_>>(), [1, 2, 3]);
+        let scoped = fts_search(
+            &conn,
+            "terms",
+            "needle",
+            1,
+            &Candidates {
+                only: Some(HashSet::from([2, 3, 4])),
+                except: Some(2),
+            },
+        )?;
+        assert_eq!(scoped, all[2..]);
+        Ok(())
+    }
 
     #[test]
     fn rrf_basic_ordering() {

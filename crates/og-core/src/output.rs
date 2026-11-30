@@ -1,43 +1,56 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use serde::Serialize;
+
 use crate::types::{OutputFormat, SearchResult};
 
 /// Print search results in the specified format.
 pub fn print_results(
-    results: &[SearchResult],
+    mut results: Vec<SearchResult>,
     format: OutputFormat,
     show_score: bool,
-    root: Option<&Path>,
+    root: &Path,
     context_lines: usize,
     preview_query: Option<&str>,
     highlight_query: Option<&str>,
-) {
-    let results: Vec<SearchResult> = results
-        .iter()
-        .map(|r| {
-            let mut r = r.clone();
-            if let Some(root) = root
-                && let Ok(rel) = Path::new(&r.file).strip_prefix(root)
-            {
-                r.file = rel.to_string_lossy().into_owned();
+) -> anyhow::Result<()> {
+    if matches!(format, OutputFormat::Json | OutputFormat::NoContent) {
+        #[derive(Serialize)]
+        struct Hit<'a> {
+            root: &'a Path,
+            #[serde(flatten)]
+            result: &'a SearchResult,
+        }
+        if matches!(format, OutputFormat::NoContent) {
+            for result in &mut results {
+                result.content = None;
             }
-            r
-        })
-        .collect();
+        }
+        let hits: Vec<_> = results.iter().map(|result| Hit { root, result }).collect();
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+        return Ok(());
+    }
 
-    match format {
-        OutputFormat::FilesOnly => print_files_only(&results),
-        OutputFormat::Json => print_json(&results, false),
-        OutputFormat::NoContent => print_json(&results, true),
-        OutputFormat::Default => print_default(
+    let cwd = std::env::current_dir().and_then(|p| p.canonicalize()).ok();
+    for result in &mut results {
+        let abs = root.join(&result.file);
+        result.file = relative_to_cwd(&abs, cwd.as_deref())
+            .to_string_lossy()
+            .into_owned();
+    }
+    if matches!(format, OutputFormat::FilesOnly) {
+        print_files_only(&results);
+    } else {
+        print_default(
             &results,
             show_score,
             context_lines,
             preview_query,
             highlight_query,
-        ),
+        );
     }
+    Ok(())
 }
 
 fn print_files_only(results: &[SearchResult]) {
@@ -49,28 +62,11 @@ fn print_files_only(results: &[SearchResult]) {
     }
 }
 
-fn print_json(results: &[SearchResult], compact: bool) {
-    if compact {
-        let output: Vec<serde_json::Value> = results
-            .iter()
-            .map(|r| {
-                let mut v = serde_json::to_value(r).unwrap_or_default();
-                if let Some(obj) = v.as_object_mut() {
-                    obj.remove("content");
-                }
-                v
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&output).unwrap_or_default()
-        );
-    } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(results).unwrap_or_default()
-        );
-    }
+/// Keep paths short under the invocation directory; elsewhere an
+/// absolute path remains usable even if the two roots differ.
+fn relative_to_cwd<'a>(path: &'a Path, cwd: Option<&Path>) -> &'a Path {
+    cwd.and_then(|base| path.strip_prefix(base).ok())
+        .unwrap_or(path)
 }
 
 fn print_default(

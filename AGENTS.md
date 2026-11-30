@@ -19,20 +19,20 @@ cargo test                            # Run tests
 ## Current Architecture
 
 ```
-Build:  Scan (ignore crate) -> Extract (tree-sitter, 25 langs) -> Embed (potion static Model2Vec, native loader) -> Catalog (SQLite FTS5) + Vectors (mmap fp16 sidecar)
-Search: Embed query -> BM25 + trigram + exact vector scan -> RRF fuse -> Code-aware boost -> Results
+Build: Scan -> Extract -> Catalog (SQLite FTS5); optional embedding -> Vectors (mmap fp16)
+Search: BM25 + trigram + optional exact vector scan -> RRF fuse -> Code-aware boost -> Results
 
 Index generations (.og/):
 - Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically
-- Generation name mixes content + model identity + schema version (any change publishes a new dir)
-- Incremental: fingerprint diff re-embeds changed files only; vector rows are position-addressed at SQLite-assigned rowids (SQLite reuses freed max rowids — never append by arithmetic)
+- Generation identity includes content, model, schema, and the pending vector count.
+- Use SQLite-assigned rowids for vector positions: SQLite reuses freed max rowids, so don't append by arithmetic.
 - Searching: walks up to find index, filters results to search scope, stale-check auto-updates before search
 ```
 
 | Component  | Implementation                                        |
 | ---------- | ----------------------------------------------------- |
 | Scanner    | `ignore` crate (gitignore-aware, binary detection)    |
-| Extraction | Tree-sitter AST (25 languages)                        |
+| Extraction | Tree-sitter AST and passages outside definitions     |
 | Embeddings | Native static Model2Vec (`minishlab/potion-code-16M-v2`, 256-d) |
 | Vector store | mmap fp16 sidecar + rayon exact scan (no ANN)       |
 | Lexical    | SQLite FTS5 (unicode61 identifier-split terms + trigram names) |
@@ -103,11 +103,13 @@ bench/              # Corpus generator, scale/parity/eval harnesses, qrels, resu
 
 - First text search auto-indexes a bounded directory if no enclosing index exists. `OG_AUTO_BUILD=0` disables this; use `og build` for larger scopes.
 - Auto-update: search detects stale files and re-indexes before searching
-- Generations: builds publish atomically via CURRENT; incremental rebuilds re-embed changed files only; `og build --force` for full rebuilds
+- Use `og build --force` for a full rebuild.
 - Model identity pins the vector space: query embedding always uses the manifest's model; model/schema change forces full rebuild
 - Current interface: CLI + `--json`; no MCP or daemon is implemented
 - Exit codes: 0 = match found, 1 = no match, 2 = error
-- File refs: `file#name` (by block name), `file:line` (by line number)
+- Marked refs: `file#name` or `file:line` for similarity; plain filenames are text queries.
+- `--no-semantic` avoids model loading on both search and build. Semantic queries fill in missing vectors against the same catalog.
+- Search JSON paths use `root` + `file`; terminal and files-only paths resolve from the calling directory.
 - Output formats: default (colored), `--json`, `--no-content`, `-l` (files only)
 - `--highlight` colors query-related tokens in terminal previews only; JSON and files-only output stay unstyled.
 

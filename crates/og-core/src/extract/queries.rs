@@ -44,6 +44,7 @@ fn get_query_for_language(lang: &str) -> Option<&'static str> {
             r#"
             (function_declaration) @function
             (class_declaration) @class
+            (class_body (method_definition) @method)
             (arrow_function) @function
             "#
         }
@@ -52,13 +53,15 @@ fn get_query_for_language(lang: &str) -> Option<&'static str> {
             (function_declaration) @function
             (class_declaration) @class
             (interface_declaration) @class
+            (class_body (method_definition) @method)
             (arrow_function) @function
             "#
         }
+        // An `impl` refers to an existing type; it doesn't define another class.
+        // Methods are symbols and the remaining implementation text is covered by passages.
         "rust" => {
             r#"
             (function_item) @function
-            (impl_item) @class
             (struct_item) @class
             (trait_item) @class
             (enum_item) @class

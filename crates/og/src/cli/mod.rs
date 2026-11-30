@@ -59,7 +59,7 @@ struct Og {
     #[usage(long)]
     code_only: bool,
 
-    /// Disable the vector channel (BM25 + trigram only)
+    /// Keyword-only search (no embedding model)
     #[usage(long)]
     no_semantic: bool,
 
@@ -105,6 +105,9 @@ struct Build {
     /// Use the deterministic test embedder (no model download; no semantic signal)
     #[usage(long)]
     deterministic: bool,
+    /// Build the keyword index without an embedding model
+    #[usage(long, conflicts("--deterministic"))]
+    no_semantic: bool,
     /// Force a full rebuild
     #[usage(short = 'f', long)]
     force: bool,
@@ -191,7 +194,13 @@ enum ModelAction {
 impl Run for Build {
     type Output = anyhow::Result<()>;
     fn run(self) -> Self::Output {
-        build::run(&self.path, self.deterministic, self.force, self.quiet)
+        build::run(
+            &self.path,
+            self.deterministic,
+            self.no_semantic,
+            self.force,
+            self.quiet,
+        )
     }
 }
 

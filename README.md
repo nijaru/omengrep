@@ -55,16 +55,19 @@ og -l "config" .               # List matching files only
 og -t py,js "api" .            # Filter by file type
 og --exclude "tests/*" "fn" .  # Exclude patterns
 og --code-only "handler" .     # Skip docs (md, txt, rst)
-og --no-semantic "handler" .   # BM25 + trigram only, no vectors
+og --no-semantic "handler" .   # Keyword search without loading a model
+og build --no-semantic .       # Explicit keyword-only build
 og outline --skeleton .        # Full signatures without bodies
 og context -n 12 --symbols 5 . # Ranked files/symbols, token-budgeted
 ```
 
-A query uses the nearest enclosing index if there is one. Otherwise, it indexes the requested directory (the current directory by default), up to 4,000 scanned entries and 32 MiB of candidate files. For a larger tree, your home directory, or a filesystem root, narrow the path or run `og build` explicitly. A single-file scope never triggers an index build in its parent. Set `OG_AUTO_BUILD=0` to disable first-search indexing. A new index includes vectors even if the first query uses `--no-semantic`.
+A query uses the nearest enclosing index if there is one. Otherwise, it indexes the requested directory (the current directory by default), up to 4,000 scanned entries and 32 MiB of candidate files. For a larger tree, your home directory, or a filesystem root, narrow the path or run `og build` explicitly. A single-file scope never triggers an index build in its parent. Set `OG_AUTO_BUILD=0` to disable first-search indexing. Keyword-only searches build and refresh the catalog without the model. A later semantic search fills in missing vectors without rereading unchanged source.
 
 File-reference similarity, outline, and context use an existing index. Searching a changed tree refreshes it first; a failed refresh is reported as an error.
 
-Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search, outline, and context report paths relative to the index root and 1-based lines. In the terminal, a search hit links to the start of its preview, which can open deeper in a block when query terms match there. JSON keeps the full block and its original range.
+Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Plain filenames are text queries; use `file#name` or `file:line` for similar code.
+
+Terminal search and `-l` print paths you can open from your current directory. Search JSON includes an absolute `root` and a `file` relative to it; outline and context paths remain relative to the index root. Lines are 1-based. The terminal links to the start of its preview; JSON keeps the full block and its original range.
 
 Exit codes: 0 = match found, 1 = no match, 2 = error.
 
@@ -92,7 +95,7 @@ Dimensions:    256
 
 ## How it works
 
-Tree-sitter parses source files into AST blocks (functions, classes, methods). Each block is indexed three ways:
+Tree-sitter finds functions, classes, and other definitions. Passages cover text outside those definitions, including comments and declarations. When enabled, the vector channel is built from the same blocks as keyword search:
 
 1. **Embeddings** — static Model2Vec vectors ([potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), 256-d), stored as fp16 rows in a memory-mapped sidecar and searched with an exact parallel scan.
 2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero.
@@ -109,13 +112,13 @@ A bare query that matches a function, method, or class name exactly (including c
 └── generations/
     └── g-<hash>/            # content + model + schema hash
         ├── catalog.sqlite   # files, blocks, block_fts, block_trigram
-        ├── vectors-000.bin  # fp16 rows at blocks.id positions
+        ├── vectors-000.bin  # fp16 rows at blocks.id positions, when built
         └── manifest.json    # model identity, dims, schema version
 ```
 
-Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Incremental builds compare file metadata first, then read and re-embed only new or changed files.
+Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Incremental builds compare file metadata first (including change time on Unix), then read only new or changed files. Keyword-only builds can leave vectors pending; semantic search fills them in before retrieving vector matches.
 
-**Upgrading:** run `og build` to regenerate an incompatible index, including indexes from earlier builds that used the old text chunker. You can reclaim space used by legacy index files with `og clean`.
+**Upgrading:** run `og build` (or `og build --no-semantic`) to regenerate an index from an older version. You can reclaim space used by legacy index files with `og clean`.
 
 ## Benchmarks
 

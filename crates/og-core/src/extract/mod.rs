@@ -2,10 +2,11 @@ pub mod languages;
 pub mod queries;
 pub mod text;
 
+use std::cmp::Reverse;
 use std::path::Path;
 
 use anyhow::Result;
-use tree_sitter::{Language, Parser, Query, StreamingIterator};
+use tree_sitter::{Language, Node, Parser, Query, StreamingIterator};
 
 use crate::types::Block;
 
@@ -69,65 +70,93 @@ impl Extractor {
         let mut cursor = tree_sitter::QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), content_bytes);
 
-        let mut blocks = Vec::new();
-        let mut seen_ranges = std::collections::HashSet::new();
-
+        let mut captures = Vec::new();
         while let Some(m) = matches.next() {
             for capture in m.captures {
                 let node = capture.node;
-                if is_decorated_inner_definition(&node) {
-                    continue;
+                let kind = query.capture_names()[capture.index as usize];
+                if !kind.starts_with('_')
+                    && node.start_byte() < node.end_byte()
+                    && !is_decorated_inner_definition(&node)
+                {
+                    captures.push((node, kind));
                 }
-
-                let range = (node.start_byte(), node.end_byte());
-                if !seen_ranges.insert(range) {
-                    continue;
-                }
-
-                let semantic_node = decorated_inner_definition(&node).unwrap_or(node);
-                let name = extract_name(&semantic_node, content_bytes);
-                let node_text = node
-                    .utf8_text(content_bytes)
-                    .unwrap_or_default()
-                    .to_string();
-
-                let capture_name = query.capture_names()[capture.index as usize];
-                let block_type = decorated_block_type(&semantic_node).unwrap_or(capture_name);
-
-                let start_line = node.start_position().row;
-                let end_line = node.end_position().row;
-
-                let skeleton =
-                    extract_skeleton(&node, content_bytes).unwrap_or_else(|| node_text.clone());
-
-                blocks.push(Block {
-                    id: Block::make_id(rel_path, start_line, &name),
-                    file: rel_path.to_string(),
-                    block_type: block_type.to_string(),
-                    name,
-                    start_line,
-                    end_line,
-                    content: node_text,
-                    skeleton,
-                });
             }
         }
 
-        if blocks.is_empty() {
+        if captures.is_empty() {
             return Ok(text::fallback_passages(rel_path, content));
         }
 
-        // Remove outer blocks whose content is fully covered by inner blocks.
-        // E.g., a class block contains all its method blocks — keep methods, drop class.
-        blocks = remove_nested_blocks(blocks);
+        // Visit parents before children and deduplicate repeated query matches.
+        captures.sort_by_key(|(node, _)| (node.start_byte(), Reverse(node.end_byte())));
+        captures.dedup_by_key(|(node, _)| (node.start_byte(), node.end_byte()));
 
+        let mut blocks = Vec::new();
+        let (mut covered, mut covered_line) = (0, 0);
+        for (i, &(node, capture_name)) in captures.iter().enumerate() {
+            let start = node.start_byte();
+            let start_line = node.start_position().row;
+            if start > covered {
+                text::append_gap(&mut blocks, rel_path, content, covered..start, covered_line);
+            }
+
+            let semantic_node = decorated_inner_definition(&node).unwrap_or(node);
+            let kind = decorated_block_type(&semantic_node).unwrap_or(capture_name);
+            let is_container = CONTAINER_TYPES.contains(&kind);
+            let body = body_node(semantic_node, is_container);
+            let skeleton = body.map(|body| extract_skeleton(node, body, content));
+
+            // Keep the declaration searchable without repeating the members' bodies.
+            // Only shorten when a real nested capture follows inside the body.
+            let header = body.and_then(|body| {
+                if !is_container || body.start_byte() <= start {
+                    return None;
+                }
+                let brace = usize::from(content[body.byte_range()].starts_with('{'));
+                let header_end = body.start_byte() + brace;
+                let rest = &captures[i + 1..];
+                let first_in_body =
+                    rest.partition_point(|(next, _)| next.start_byte() < header_end);
+                rest.get(first_in_body)
+                    .filter(|(next, _)| next.end_byte() <= body.end_byte())
+                    .map(|_| content[start..header_end].trim_end())
+            });
+            let (end, end_row) = if let Some(header) = header {
+                (
+                    start + header.len(),
+                    start_line + header.bytes().filter(|&ch| ch == b'\n').count(),
+                )
+            } else {
+                (node.end_byte(), node.end_position().row)
+            };
+            let node_text = &content[start..end];
+            blocks.push(Block {
+                id: format!("{rel_path}:ast:{start}:{}", node.end_byte()),
+                file: rel_path.to_string(),
+                block_type: kind.to_string(),
+                name: extract_name(&semantic_node, content_bytes),
+                start_line,
+                end_line: end_row - usize::from(node_text.ends_with('\n')),
+                content: node_text.to_string(),
+                skeleton: skeleton.unwrap_or_else(|| node_text.to_string()),
+            });
+            // A nested capture must not move the coverage frontier backwards.
+            if end > covered {
+                (covered, covered_line) = (end, end_row);
+            }
+        }
+        text::append_gap(
+            &mut blocks,
+            rel_path,
+            content,
+            covered..content.len(),
+            covered_line,
+        );
         Ok(blocks)
     }
 }
 
-/// Container block types that should be removed when they have children.
-/// Functions/methods are NOT containers — a decorated_definition wrapping
-/// a function_definition should keep the outer (decorated) block.
 const CONTAINER_TYPES: &[&str] = &[
     "class",
     "struct",
@@ -138,58 +167,6 @@ const CONTAINER_TYPES: &[&str] = &[
     "interface",
     "block",
 ];
-
-/// Remove container blocks whose content is fully covered by children.
-/// Only drops class/struct/module/impl parents, not function wrappers
-/// like decorated_definition.
-fn remove_nested_blocks(mut blocks: Vec<Block>) -> Vec<Block> {
-    if blocks.len() <= 1 {
-        return blocks;
-    }
-
-    // Sort by start line, then by size descending (larger blocks first)
-    blocks.sort_by(|a, b| {
-        a.start_line
-            .cmp(&b.start_line)
-            .then(b.end_line.cmp(&a.end_line))
-    });
-
-    let mut keep = vec![true; blocks.len()];
-
-    for i in 0..blocks.len() {
-        if !keep[i] {
-            continue;
-        }
-        // Only container types get dropped when they have children
-        if !CONTAINER_TYPES.contains(&blocks[i].block_type.as_str()) {
-            continue;
-        }
-        for j in (i + 1)..blocks.len() {
-            if blocks[j].start_line > blocks[i].end_line {
-                break; // sorted — no more children possible
-            }
-            if !keep[j] {
-                continue;
-            }
-            let is_contained = blocks[j].start_line >= blocks[i].start_line
-                && blocks[j].end_line <= blocks[i].end_line
-                && (blocks[j].start_line != blocks[i].start_line
-                    || blocks[j].end_line != blocks[i].end_line);
-            if !is_contained {
-                continue;
-            }
-
-            keep[i] = false;
-            break;
-        }
-    }
-
-    blocks
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, b)| if keep[i] { Some(b) } else { None })
-        .collect()
-}
 
 fn is_decorated_inner_definition(node: &tree_sitter::Node) -> bool {
     matches!(node.kind(), "function_definition" | "class_definition")
@@ -219,6 +196,13 @@ fn decorated_block_type(node: &tree_sitter::Node) -> Option<&'static str> {
 
 /// Extract the name identifier from a tree-sitter node.
 fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
+    if let Some(name) = node.child_by_field_name("name")
+        && !name.is_missing()
+        && let Ok(text) = name.utf8_text(source)
+    {
+        return text.to_string();
+    }
+
     let name_types = [
         "identifier",
         "name",
@@ -256,8 +240,13 @@ fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
     "anonymous".to_string()
 }
 
-/// Extract a skeleton representation of a block by omitting its body node.
-fn extract_skeleton(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
+fn body_node(node: Node<'_>, is_container: bool) -> Option<Node<'_>> {
+    if is_container && let Some(body) = node.child_by_field_name("body") {
+        return Some(body);
+    }
+
+    // Some grammars leave the body unlabelled.
+
     let body_types = [
         "block",
         "statement_block",
@@ -270,46 +259,94 @@ fn extract_skeleton(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
         "do_block",
         "enum_body_item",
         "struct_body_item",
+        "body",
     ];
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| body_types.contains(&child.kind()))
+}
 
-    let mut body_node = None;
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            let kind = child.kind();
-            if body_types.contains(&kind) {
-                body_node = Some(child);
-                break;
-            }
-        }
-    }
-
-    let body = body_node?;
-
-    let start_byte = node.start_byte();
-    let body_start = body.start_byte();
-    let body_end = body.end_byte();
-    let end_byte = node.end_byte();
-
-    let mut skeleton = Vec::new();
-    skeleton.extend_from_slice(&source[start_byte..body_start]);
-
-    let body_text = body.utf8_text(source).unwrap_or("");
-    if body_text.starts_with('{') && body_text.ends_with('}') {
-        skeleton.extend_from_slice(b"{ ... }");
+/// Extract a skeleton representation of a block by omitting its body node.
+fn extract_skeleton(node: Node<'_>, body: Node<'_>, source: &str) -> String {
+    let body_text = &source[body.byte_range()];
+    let placeholder = if body_text.starts_with('{') && body_text.ends_with('}') {
+        "{ ... }"
     } else if body_text.starts_with(':') {
-        skeleton.extend_from_slice(b": ...");
+        ": ..."
     } else {
-        skeleton.extend_from_slice(b"...");
-    }
-
-    skeleton.extend_from_slice(&source[body_end..end_byte]);
-
-    String::from_utf8(skeleton).ok()
+        "..."
+    };
+    format!(
+        "{}{placeholder}{}",
+        &source[node.start_byte()..body.start_byte()],
+        &source[body.end_byte()..node.end_byte()],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use crate::extract::Extractor;
+
+    #[test]
+    fn same_line_arrows_have_distinct_byte_range_keys() {
+        let source = "const one = () => 1; const two = () => 2;";
+        let mut extractor = Extractor::new();
+        for file in ["same.js", "same.ts"] {
+            let blocks = extractor.extract(file, source).unwrap();
+            let arrows: Vec<_> = blocks
+                .iter()
+                .filter(|b| b.block_type == "function")
+                .collect();
+            assert_eq!(arrows.len(), 2);
+            for (arrow, expected) in arrows.into_iter().zip(["() => 1", "() => 2"]) {
+                let start = source.find(expected).unwrap();
+                let end = start + expected.len();
+                assert_eq!(arrow.id, format!("{file}:ast:{start}:{end}"));
+                assert_eq!(arrow.name, "anonymous");
+                assert_eq!((arrow.start_line, arrow.end_line), (0, 0));
+                assert_eq!(arrow.content, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn named_class_keeps_its_header_and_indexes_members_without_repeating_bodies() {
+        let source = "class JobRunner {\n  limit = 10;\n  run() { return this.limit; }\n}\n";
+        let mut extractor = Extractor::new();
+        for file in ["jobs.js", "jobs.ts"] {
+            let blocks = extractor.extract(file, source).unwrap();
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[0].name, "JobRunner");
+            assert_eq!(blocks[0].block_type, "class");
+            assert_eq!(blocks[0].content, "class JobRunner {");
+            assert_eq!(blocks[0].skeleton, "class JobRunner { ... }");
+            assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 0));
+            assert_eq!(blocks[1].content, "limit = 10;");
+            assert_eq!((blocks[1].start_line, blocks[1].end_line), (1, 1));
+            assert_eq!(blocks[2].name, "run");
+            assert_eq!(blocks[2].content, "run() { return this.limit; }");
+        }
+    }
+
+    #[test]
+    fn rust_passages_cover_code_before_between_and_after_ast_blocks() {
+        let source = "\n  pub const KEEPALIVE_DEFAULT: u32 = 120;\r\n\nfn default_value() {\n    fn nested() {}\n}\n\nconst FLAG: bool = true;\nfn other() {} const TAIL: u32 = 1;\n";
+        let blocks = Extractor::new().extract("config.rs", source).unwrap();
+        let passages: Vec<_> = blocks
+            .iter()
+            .filter(|block| block.block_type == "file")
+            .map(|block| (block.start_line, block.end_line, block.content.as_str()))
+            .collect();
+        assert_eq!(
+            passages,
+            [
+                (1, 1, "pub const KEEPALIVE_DEFAULT: u32 = 120;"),
+                (7, 7, "const FLAG: bool = true;"),
+                (8, 8, "const TAIL: u32 = 1;"),
+            ]
+        );
+        assert!(blocks.iter().any(|block| block.name == "default_value"));
+    }
 
     #[test]
     fn decorated_python_function_uses_inner_name() {
@@ -351,7 +388,8 @@ def dataclass(cls):
 
 @dataclass
 class DecoratedThing:
-    pass
+    def method(self):
+        pass
 "#,
             )
             .unwrap();
@@ -362,7 +400,9 @@ class DecoratedThing:
             .collect();
 
         assert_eq!(matching.len(), 1);
-        assert_eq!(matching[0].start_line, 4);
+        assert_eq!((matching[0].start_line, matching[0].end_line), (4, 5));
         assert_eq!(matching[0].block_type, "class");
+        assert_eq!(matching[0].content, "@dataclass\nclass DecoratedThing:");
+        assert!(blocks.iter().any(|block| block.name == "method"));
     }
 }

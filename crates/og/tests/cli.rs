@@ -164,7 +164,41 @@ fn same_size_subsecond_edit_is_refreshed() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Status:       stale"));
-    og().args(["-q", "--no-semantic", "-l", "bravo_unique", root])
+    og().current_dir(root)
+        .args(["-q", "--no-semantic", "-l", "bravo_unique"])
+        .assert()
+        .success()
+        .stdout("source.rs\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn same_size_edit_with_restored_mtime_is_refreshed() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("source.rs");
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let rewrite = |text| {
+        std::fs::write(&file, text).unwrap();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+    };
+    rewrite("fn alpha_unique() {}\n");
+    let root = tmp.path().to_str().unwrap();
+    og().args(["build", "--deterministic", "-q", root])
+        .assert()
+        .success();
+    rewrite("fn bravo_unique() {}\n");
+    og().args(["status", root])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Status:       stale"));
+    og().current_dir(root)
+        .args(["-q", "--no-semantic", "-l", "bravo_unique"])
         .assert()
         .success()
         .stdout("source.rs\n");
@@ -266,6 +300,79 @@ fn large_cold_search_refuses_before_writing_an_index_or_fetching_the_model() {
         .stderr(predicate::str::contains("Downloading embedding model").not());
     assert!(!tmp.path().join(".og").exists());
     assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn keyword_only_build_and_refresh_do_not_load_the_model() {
+    let tmp = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let file = tmp.path().join("worker.rs");
+    let command = || {
+        let mut cmd = og();
+        cmd.current_dir(tmp.path())
+            .env("HF_HOME", cache.path())
+            .env_remove("OG_AUTO_BUILD");
+        cmd
+    };
+    std::fs::write(&file, "fn first_symbol() {}\n").unwrap();
+    command()
+        .args(["-q", "--no-semantic", "-l", "first_symbol"])
+        .assert()
+        .success()
+        .stdout("worker.rs\n")
+        .stderr("");
+    std::fs::write(&file, "fn revised_symbol() {}\n").unwrap();
+    command()
+        .args(["-q", "--no-semantic", "-l", "revised_symbol"])
+        .assert()
+        .success()
+        .stdout("worker.rs\n")
+        .stderr("");
+    command()
+        .args(["build", "-q", "--force", "--no-semantic"])
+        .assert()
+        .success()
+        .stderr("");
+    command()
+        .args(["status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("none (lexical index)"));
+    assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn text_filename_query_and_result_paths_work_from_a_subdirectory() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("search.rs"),
+        "fn look_for_name() { println!(\"search.rs\"); }\n",
+    )
+    .unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "--deterministic", "-q"])
+        .assert()
+        .success();
+
+    og().current_dir(&src)
+        .args(["-q", "--no-semantic", "-l", "search.rs"])
+        .assert()
+        .success()
+        .stdout("search.rs\n")
+        .stderr("");
+    let out = og()
+        .current_dir(&src)
+        .args(["-q", "--no-semantic", "--json", "search.rs"])
+        .assert()
+        .success();
+    let hits: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(hits[0]["file"], "src/search.rs");
+    assert_eq!(
+        hits[0]["root"],
+        tmp.path().canonicalize().unwrap().to_str().unwrap()
+    );
 }
 
 #[test]
@@ -1079,7 +1186,8 @@ fn corrupt_catalog_incremental_build_recovers() {
             "Rebuilding (previous generation unreadable or incompatible)",
         ))
         .stderr(predicate::str::contains("Replacing corrupt generation"));
-    og().args(["-q", "-l", "probe_a", tmp.path().to_str().unwrap()])
+    og().current_dir(tmp.path())
+        .args(["-q", "-l", "probe_a"])
         .assert()
         .code(0)
         .stdout("t.rs\n");
@@ -1158,7 +1266,8 @@ fn missing_catalog_is_not_created_by_search_and_force_build_recovers() {
     .assert()
     .code(0)
     .stderr(predicate::str::contains("Replacing corrupt generation"));
-    og().args(["-q", "-l", "probe_c", tmp.path().to_str().unwrap()])
+    og().current_dir(tmp.path())
+        .args(["-q", "-l", "probe_c"])
         .assert()
         .code(0)
         .stdout("t.rs\n");
@@ -1188,7 +1297,8 @@ fn symlinks_followed_once_no_double_indexing() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Files:         1"));
-    og().args(["-q", "-l", "sym_probe", tmp.path().to_str().unwrap()])
+    og().current_dir(tmp.path())
+        .args(["-q", "-l", "sym_probe"])
         .assert()
         .code(0)
         .stdout("real/t.rs\n");

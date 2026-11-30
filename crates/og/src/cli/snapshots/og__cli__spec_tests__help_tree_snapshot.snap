@@ -32,7 +32,7 @@ Flags:
   -t, --type <TYPE>        Filter file types (py,js,ts)
       --exclude <EXCLUDE>  Exclude glob patterns
       --code-only          Exclude docs (md, txt, rst)
-      --no-semantic        Disable the vector channel (BM25 + trigram only)
+      --no-semantic        Keyword-only search (no embedding model)
   -C, --context <CONTEXT>  Content preview lines (0 = none)
                            (default: 5)
   -e, --regex <REGEX>      Filter results by regex (applied to content and name)
@@ -52,6 +52,7 @@ Arguments:
 Flags:
       --deterministic  Use the deterministic test embedder (no model download;
                        no semantic signal)
+      --no-semantic    Build the keyword index without an embedding model
   -f, --force          Force a full rebuild
   -q, --quiet          Suppress progress
   -h, --help           Print help

@@ -19,19 +19,19 @@ pub fn run_search(
     with_semantic: bool,
     quiet: bool,
     filters: &Filters,
-) -> Result<(Vec<SearchResult>, bool)> {
+) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
     let start = path
         .canonicalize()
         .with_context(|| format!("opening search path {}", path.display()))?;
     if num_results == 0 || query.trim().is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok((start, Vec::new(), false));
     }
     let (index_root, found) = index::find_index_root(&start);
     let idx = if found {
-        index::open_fresh(&index_root, quiet)?
+        index::open_for_search(&index_root, quiet, with_semantic)?
     } else if auto_build_enabled() {
-        let Some(index) = index::open_on_demand(&index_root, quiet)? else {
-            return Ok((Vec::new(), false));
+        let Some(index) = index::open_on_demand(&index_root, quiet, with_semantic)? else {
+            return Ok((index_root, Vec::new(), false));
         };
         index
     } else {
@@ -40,7 +40,9 @@ pub fn run_search(
         );
     };
     let scope = Scope::within(&index_root, &start)?;
-    retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)
+    let (hits, lexical) =
+        retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)?;
+    Ok((index_root, hits, lexical))
 }
 
 fn auto_build_enabled() -> bool {
@@ -60,7 +62,7 @@ pub fn run_similar(
     with_semantic: bool,
     quiet: bool,
     filters: &Filters,
-) -> Result<Vec<SearchResult>> {
+) -> Result<(PathBuf, Vec<SearchResult>)> {
     let (ref_path, line, name) = reference.parts();
     let abs = Path::new(ref_path)
         .canonicalize()
@@ -70,17 +72,19 @@ pub fn run_similar(
         anyhow::bail!("No index found. Run 'og build' first.");
     }
 
-    let idx = index::open_fresh(&index_root, quiet)?;
+    let idx = index::open_for_search(&index_root, quiet, with_semantic)?;
     let scope = match path {
         Some(path) => Scope::within(&index_root, &path.canonicalize()?)?,
         None => Scope::All,
     };
     let rel = abs.strip_prefix(&index_root)?.to_string_lossy();
-    retrieve::similar_filtered(&idx, (&rel, line, name), k, with_semantic, filters, &scope)
+    let hits =
+        retrieve::similar_filtered(&idx, (&rel, line, name), k, with_semantic, filters, &scope)?;
+    Ok((index_root, hits))
 }
 
-/// Parse query as file reference: file#name, file:line, or existing file.
-/// Ported verbatim from v0.0.3 policy.
+/// Only marked file references switch to similarity search. A bare query
+/// is text even when a file with that name exists.
 pub fn parse_file_reference(query: &str) -> Option<FileRef> {
     if query.is_empty() {
         return None;
@@ -113,13 +117,6 @@ pub fn parse_file_reference(query: &str) -> Option<FileRef> {
                 line,
             });
         }
-    }
-
-    let path = Path::new(query);
-    if path.exists() && path.is_file() {
-        return Some(FileRef::ByFile {
-            path: query.to_string(),
-        });
     }
 
     None

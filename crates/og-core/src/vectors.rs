@@ -28,6 +28,14 @@ pub struct VectorStore {
 }
 
 impl VectorStore {
+    pub(crate) fn empty() -> Self {
+        Self {
+            mmap: None,
+            dims: 0,
+            row_bytes: 0,
+        }
+    }
+
     /// Open `vectors-000.bin` with `dims` dimensions, fp16 rows.
     pub fn open(path: &Path, dims: usize) -> Result<Self> {
         let file =
@@ -86,6 +94,9 @@ impl VectorStore {
         eligible: impl Fn(i64) -> bool + Sync,
     ) -> Vec<(i64, f32)> {
         debug_assert_eq!(query.len(), self.dims, "query/vector dim mismatch");
+        if k == 0 {
+            return Vec::new();
+        }
         let mut ranked: Vec<(i64, f32)> = (0..self.len())
             .into_par_iter()
             .filter_map(|i| {
@@ -103,8 +114,13 @@ impl VectorStore {
                 (dot >= SIMILARITY_FLOOR).then_some((rowid, dot))
             })
             .collect();
-        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        ranked.truncate(k);
+        // The same total order selects and sorts, including ties at the cutoff.
+        let compare = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if k < ranked.len() {
+            ranked.select_nth_unstable_by(k, compare);
+            ranked.truncate(k);
+        }
+        ranked.sort_unstable_by(compare);
         ranked
     }
 }
@@ -247,6 +263,36 @@ mod tests {
         // a matches itself with cosine ~1.0 (fp16 lane error ~2^-11)
         assert_eq!(top[0].0, 1);
         assert!((top[0].1 - 1.0).abs() < 5e-3, "cosine: {}", top[0].1);
+    }
+
+    #[test]
+    fn partial_top_k_matches_full_sort() {
+        let (_dir, path) = tempdir();
+        let mut writer = VectorWriter::create(&path, 2).unwrap();
+        let mut eligible_scores = Vec::new();
+        let eligible = |rowid| rowid % 5 != 0;
+        for rowid in 1..=128 {
+            if rowid % 11 == 0 {
+                continue; // Sidecar holes have an implicit zero score.
+            }
+            // Exactly representable as fp16, with many ties across the cutoff.
+            let score = (rowid % 8) as f32 / 8.0;
+            writer.write_at(rowid, &[score, 0.0]).unwrap();
+            if eligible(rowid) && score >= SIMILARITY_FLOOR {
+                eligible_scores.push((rowid, score));
+            }
+        }
+        writer.finish().unwrap();
+        let store = VectorStore::open(&path, 2).unwrap();
+        // Scores were appended in rowid order; stable sort preserves that on ties.
+        eligible_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for k in [0, 1, 7, 15, 32, eligible_scores.len(), usize::MAX] {
+            assert_eq!(
+                store.top_k_where(&[1.0, 0.0], k, eligible),
+                eligible_scores[..k.min(eligible_scores.len())],
+                "k={k}"
+            );
+        }
     }
 
     #[test]

@@ -109,7 +109,6 @@ const SENSITIVE_PATTERNS: &[&str] = &[
     ".key",
     // Cloud/Platform Credentials
     "credentials",
-    "config", // Often in .aws/ or .google/
     "service-account.json",
     "client_secret.json",
     // SSH Keys
@@ -175,9 +174,16 @@ fn should_skip(path: &Path) -> bool {
 struct Candidate {
     path: PathBuf,
     relative: String,
-    size: u64,
-    mtime: i64,
+    fingerprint: Fingerprint,
     tracked: bool,
+}
+
+/// Size and wall-clock timestamps captured before reading source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    pub size: i64,
+    pub mtime: i64,
+    pub ctime: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +204,7 @@ pub(crate) struct Plan {
 pub(crate) struct SourceFile {
     pub path: String,
     pub source: String,
-    pub mtime: i64,
+    pub fingerprint: Fingerprint,
 }
 
 pub(crate) struct Changes {
@@ -253,8 +259,11 @@ impl Plan {
             if let Some(source) = source {
                 changes.changed.push(SourceFile {
                     path: file.relative,
+                    fingerprint: Fingerprint {
+                        size: source.len() as i64,
+                        ..file.fingerprint
+                    },
                     source,
-                    mtime: file.mtime,
                 });
             } else if file.tracked {
                 changes.removed.push(file.relative);
@@ -266,7 +275,7 @@ impl Plan {
 
 pub(crate) fn plan(
     root: &Path,
-    mut previous: HashMap<String, (i64, i64)>,
+    mut previous: HashMap<String, Fingerprint>,
     budget: Option<Budget>,
 ) -> Result<Plan> {
     let mut unchanged = 0;
@@ -312,15 +321,18 @@ pub(crate) fn plan(
         }
         let relative = path.strip_prefix(root)?.to_string_lossy();
         let prior = previous.remove(relative.as_ref());
-        let mtime = metadata_mtime(&meta);
-        if prior == Some((meta.len() as i64, mtime)) {
+        let fingerprint = Fingerprint {
+            size: meta.len() as i64,
+            mtime: metadata_mtime(&meta),
+            ctime: metadata_ctime(&meta),
+        };
+        if prior == Some(fingerprint) {
             unchanged += 1;
         } else {
             candidates.push(Candidate {
                 path: path.to_path_buf(),
                 relative: relative.into_owned(),
-                size: meta.len(),
-                mtime,
+                fingerprint,
                 tracked: prior.is_some(),
             });
         }
@@ -341,6 +353,19 @@ fn metadata_mtime(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+fn metadata_ctime(meta: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn metadata_ctime(_: &std::fs::Metadata) -> i64 {
+    0
+}
+
 fn read_text(candidate: &Candidate, bounded: bool) -> Result<Option<String>> {
     let path = &candidate.path;
     let file = match std::fs::File::open(path) {
@@ -349,11 +374,11 @@ fn read_text(candidate: &Candidate, bounded: bool) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let limit = if bounded {
-        candidate.size
+        candidate.fingerprint.size as u64
     } else {
         MAX_FILE_SIZE
     };
-    let mut raw = Vec::with_capacity(candidate.size as usize);
+    let mut raw = Vec::with_capacity(candidate.fingerprint.size as usize);
     file.take(limit + 1)
         .read_to_end(&mut raw)
         .with_context(|| format!("reading {}", path.display()))?;
@@ -394,6 +419,21 @@ pub(crate) fn count_ignore_files(root: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use crate::scan::{Budget, plan};
+
+    #[test]
+    fn ordinary_config_files_are_indexable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("buildconfig"), "build_mode = local\n").unwrap();
+        let hidden = dir.path().join(".aws");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("config"), "private config\n").unwrap();
+        let changes = plan(dir.path(), Default::default(), None)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(changes.changed.len(), 1);
+        assert_eq!(changes.changed[0].path, "buildconfig");
+    }
 
     #[test]
     fn bounded_plan_cannot_read_more_bytes_than_it_counted() {

@@ -18,6 +18,7 @@ use anyhow::Result;
 use owo_colors::OwoColorize;
 
 use crate::index::{self, Index};
+use crate::scope_sql::PathScope;
 
 pub use outline::{OutlineFile, build_outline, outline_json, print_default as print_outline};
 pub use rank::{IndexedBlock, RankedFile, rank_context};
@@ -103,36 +104,21 @@ pub fn scope_matches(file: &str, scope: Option<&str>) -> bool {
     }
 }
 
-fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
-/// SQL predicate for `col` implementing [`scope_matches`].
-fn scope_predicate(col: &str, scope: Option<&str>) -> (String, Vec<String>) {
-    match scope {
-        None => ("1 = 1".to_string(), Vec::new()),
-        Some(prefix) => (
-            format!("({col} = ?1 OR {col} LIKE ?2 ESCAPE '\\')"),
-            vec![prefix.to_string(), format!("{}/%", escape_like(prefix))],
-        ),
-    }
+/// SQL scope implementing [`scope_matches`].
+fn context_scope(scope: Option<&str>) -> PathScope<'_> {
+    scope.map_or(PathScope::All, |prefix| PathScope::Tree {
+        prefix,
+        separator: b'/',
+    })
 }
 
 /// Indexed file paths in scope, sorted (includes files with zero blocks).
 pub fn files_in_scope(conn: &rusqlite::Connection, scope: Option<&str>) -> Result<Vec<String>> {
-    let (pred, args) = scope_predicate("path", scope);
-    let sql = format!("SELECT path FROM files WHERE {pred} ORDER BY path");
-    let mut stmt = conn.prepare(&sql)?;
-    let refs: Vec<String> = match args.as_slice() {
-        [a, b] => stmt
-            .query_map(rusqlite::params![a, b], |row| row.get(0))?
-            .collect::<std::result::Result<_, _>>()?,
-        _ => stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<std::result::Result<_, _>>()?,
-    };
+    let (sql, args) = context_scope(scope).select("path", "files", "path", "");
+    let mut stmt = conn.prepare(&format!("{sql} ORDER BY path"))?;
+    let refs = stmt
+        .query_map(rusqlite::params_from_iter(args), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(refs)
 }
 
@@ -143,17 +129,18 @@ pub fn load_block_rows(
     scope: Option<&str>,
     include_docs: bool,
 ) -> Result<Vec<BlockRow>> {
-    let (pred, args) = scope_predicate("file", scope);
     let doc_filter = if include_docs {
         ""
     } else {
         " AND block_type NOT IN ('text', 'section')"
     };
-    let sql = format!(
-        "SELECT file, name, block_type, start_line, end_line, content, skeleton \
-         FROM blocks WHERE {pred}{doc_filter} ORDER BY file, start_line"
+    let (sql, args) = context_scope(scope).select(
+        "file, name, block_type, start_line, end_line, content, skeleton",
+        "blocks",
+        "file",
+        doc_filter,
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&format!("{sql} ORDER BY file, start_line"))?;
     let map_row = |row: &rusqlite::Row<'_>| {
         Ok(BlockRow {
             file: row.get(0)?,
@@ -165,14 +152,9 @@ pub fn load_block_rows(
             skeleton: row.get(6)?,
         })
     };
-    let rows: Vec<BlockRow> = match args.as_slice() {
-        [a, b] => stmt
-            .query_map(rusqlite::params![a, b], map_row)?
-            .collect::<std::result::Result<_, _>>()?,
-        _ => stmt
-            .query_map([], map_row)?
-            .collect::<std::result::Result<_, _>>()?,
-    };
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), map_row)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
 

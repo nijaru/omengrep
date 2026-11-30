@@ -77,6 +77,13 @@ fn outline_skeleton_golden() {
         "type": "class"
       },
       {
+        "end_line": 6,
+        "line": 6,
+        "name": "alpha.rs",
+        "skeleton": "impl Config {",
+        "type": "file"
+      },
+      {
         "end_line": 9,
         "line": 7,
         "name": "load",
@@ -137,19 +144,19 @@ fn context_golden() {
     let json = serde_json::to_string_pretty(&context::context_json(&ranked)).unwrap();
     let expected = r#"[
   {
-    "definition_score": 9.0,
+    "definition_score": 10.0,
     "file": "src/alpha.rs",
     "inbound_files": 1,
-    "inbound_refs": 2,
-    "score": 16.0,
+    "inbound_refs": 3,
+    "score": 19.0,
     "symbols": [
       {
         "end_line": 4,
         "inbound_files": 1,
-        "inbound_refs": 1,
+        "inbound_refs": 2,
         "line": 1,
         "name": "Config",
-        "score": 8.5,
+        "score": 10.5,
         "type": "class"
       },
       {
@@ -173,11 +180,11 @@ fn context_golden() {
     ]
   },
   {
-    "definition_score": 2.0,
+    "definition_score": 3.0,
     "file": "src/beta.rs",
     "inbound_files": 0,
     "inbound_refs": 0,
-    "score": 2.0,
+    "score": 3.0,
     "symbols": [
       {
         "end_line": 6,
@@ -187,6 +194,15 @@ fn context_golden() {
         "name": "run",
         "score": 2.0,
         "type": "function"
+      },
+      {
+        "end_line": 1,
+        "inbound_files": 0,
+        "inbound_refs": 0,
+        "line": 1,
+        "name": "beta.rs",
+        "score": 1.0,
+        "type": "file"
       }
     ]
   }
@@ -225,6 +241,36 @@ fn scope_matches_legacy_rule() {
     // LIKE metacharacters must not act as wildcards.
     assert!(!context::scope_matches("src100/a.rs", Some("src_")));
     assert!(context::scope_matches("src_/a.rs", Some("src_")));
+}
+
+#[test]
+fn context_sql_scope_is_case_sensitive_and_component_bounded() -> anyhow::Result<()> {
+    // Use SQLite directly so case-only siblings also work on case-insensitive filesystems.
+    let conn = rusqlite::Connection::open_in_memory()?;
+    og_core::catalog::init_schema(&conn)?;
+    for path in [
+        "Mod/a.rs",
+        "Mod/sub/b.rs",
+        "mod/a.rs",
+        "Module/a.rs",
+        "Mod0/a.rs",
+    ] {
+        conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
+        conn.execute(
+            "INSERT INTO blocks VALUES (NULL, ?1, ?1, 'function', '', 0, 0, '', '', 1)",
+            [path],
+        )?;
+    }
+    conn.execute("INSERT INTO files VALUES ('Mod/empty.rs', 0, 0, 0, '')", [])?;
+
+    let files = context::files_in_scope(&conn, Some("Mod"))?;
+    assert_eq!(files, ["Mod/a.rs", "Mod/empty.rs", "Mod/sub/b.rs"]);
+    let files = context::files_in_scope(&conn, Some("Mod/a.rs"))?;
+    assert_eq!(files, ["Mod/a.rs"]);
+    let blocks = context::load_block_rows(&conn, Some("Mod"), false)?;
+    let paths: Vec<_> = blocks.iter().map(|row| row.file.as_str()).collect();
+    assert_eq!(paths, ["Mod/a.rs", "Mod/sub/b.rs"]);
+    Ok(())
 }
 
 #[test]

@@ -37,28 +37,13 @@ pub fn run(params: &SearchParams<'_>) -> Result<()> {
         params.regex,
     )?;
 
-    // File reference? -> similar-code search. Warn when the input is
-    // ambiguous: a plausible search query that also names a real file
-    // (e.g. `og auth.py` intending search) silently switches modes here.
-    // Path-with-marker refs (file#name, file:line) are unambiguous.
     if let Some(file_ref) = search::parse_file_reference(query) {
-        let ambiguous = matches!(&file_ref, FileRef::ByFile { .. })
-            && !query.contains('#')
-            && !query.contains(':')
-            && !params.quiet;
-        if ambiguous {
-            eprintln!(
-                "Note: '{}' is an existing file — running similar-code search. \
-                 For text search, quote it differently or pass a subdirectory path.",
-                query
-            );
-        }
         return run_similar(file_ref, params, &filters);
     }
 
     let path = params.path.unwrap_or(Path::new("."));
     let t0 = Instant::now();
-    let (results, lexical_matched) = search::run_search(
+    let (root, results, lexical_matched) = search::run_search(
         query,
         path,
         params.num_results,
@@ -79,29 +64,20 @@ pub fn run(params: &SearchParams<'_>) -> Result<()> {
         eprintln!("Note: no keyword matches; showing nearest semantic candidates only");
     }
 
-    let root = path.canonicalize()?;
+    let count = results.len();
     output::print_results(
-        &results,
+        results,
         params.format,
         false,
-        Some(&root),
+        &root,
         params.context_lines,
         Some(query),
         params.highlight.then_some(query),
-    );
+    )?;
 
     if !params.quiet && !matches!(params.format, OutputFormat::Json | OutputFormat::FilesOnly) {
-        let result_word = if results.len() == 1 {
-            "result"
-        } else {
-            "results"
-        };
-        eprintln!(
-            "{} {} ({:.2}s)",
-            results.len(),
-            result_word,
-            search_time.as_secs_f64()
-        );
+        let word = if count == 1 { "result" } else { "results" };
+        eprintln!("{count} {word} ({:.2}s)", search_time.as_secs_f64());
     }
 
     std::process::exit(EXIT_MATCH);
@@ -122,7 +98,7 @@ fn run_similar(
     filters: &search::Filters,
 ) -> Result<()> {
     let t0 = Instant::now();
-    let results = search::run_similar(
+    let (root, results) = search::run_similar(
         &file_ref,
         params.path,
         params.num_results,
@@ -136,30 +112,21 @@ fn run_similar(
         no_match(params.format, params.quiet, "No similar code found");
     }
 
-    let root = params.path.map(Path::canonicalize).transpose()?;
+    let count = results.len();
     let (_, _, name) = file_ref.parts();
     output::print_results(
-        &results,
+        results,
         params.format,
         true,
-        root.as_deref(),
+        &root,
         params.context_lines,
         None,
         params.highlight.then_some(name.unwrap_or("")),
-    );
+    )?;
 
     if !params.quiet && !matches!(params.format, OutputFormat::Json | OutputFormat::FilesOnly) {
-        let result_word = if results.len() == 1 {
-            "result"
-        } else {
-            "results"
-        };
-        eprintln!(
-            "{} similar {} ({:.2}s)",
-            results.len(),
-            result_word,
-            search_time.as_secs_f64()
-        );
+        let word = if count == 1 { "result" } else { "results" };
+        eprintln!("{count} similar {word} ({:.2}s)", search_time.as_secs_f64());
     }
 
     Ok(())

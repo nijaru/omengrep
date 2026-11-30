@@ -45,6 +45,19 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 
 ### Fixed
 
+- Same-line definitions get distinct source-span keys. Classes with methods
+  remain searchable, and text outside definitions (including constants and
+  comments) is indexed. Run `og build` to update older indexes.
+- On Unix, freshness also checks change time: a same-size edit remains
+  detectable even when the modification time is restored.
+- Terminal and files-only search paths resolve from the calling directory.
+  Search JSON includes `root` as the base for its relative `file` paths.
+  Bare filenames no longer switch to similar-code search.
+- Keyword-only search and `og build --no-semantic` do not load the embedding
+  model. Semantic search fills in pending vectors when needed.
+- Directory and file scopes use indexed catalog lookups. Narrow scopes
+  constrain FTS before ranking, and exact vector search sorts only the
+  selected top results.
 - Text without a supported parser is indexed beyond the first 50 lines.
   Text and Markdown hits carry the source lines of each passage, not a
   section-wide or reconstructed range. Run `og build` to refresh older indexes.
