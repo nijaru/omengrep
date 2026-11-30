@@ -17,7 +17,13 @@ Install `og` from crates.io:
 cargo install omengrep
 ```
 
-For a prebuilt binary, see the [GitHub releases](https://github.com/nijaru/omengrep/releases). To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
+On Apple Silicon Macs, you can install with Homebrew:
+
+```bash
+brew install nijaru/tap/og
+```
+
+The [GitHub releases](https://github.com/nijaru/omengrep/releases) also offer prebuilt binaries for Apple Silicon macOS and x86-64 Linux. To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/nijaru/omengrep && cd omengrep
