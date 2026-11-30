@@ -457,6 +457,72 @@ fn restrictions_apply_before_top_k() {
     .stdout("wanted/hit.rs\n");
 }
 
+#[test]
+fn exact_symbol_names_win_before_the_limit_and_respect_scope() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    std::fs::create_dir(tmp.path().join("examples")).unwrap();
+    let wrappers = (0..64)
+        .map(|i| format!("fn loadSnapshotExample{i}() {{ loadSnapshot(); }}\n"))
+        .collect::<String>();
+    std::fs::write(tmp.path().join("examples/usage.rs"), wrappers).unwrap();
+    std::fs::write(
+        tmp.path().join("README.md"),
+        "# loadSnapshot\n\nA usage example.\n",
+    )
+    .unwrap();
+    // A long definition with one occurrence can fall below short
+    // mentions in BM25 even when its symbol exactly matches the query.
+    let body = "    accumulate(counter);\n".repeat(128);
+    std::fs::write(
+        tmp.path().join("snapshot.rs"),
+        format!("fn loadSnapshot() {{\n{body}}}\n\nfn io() {{}}\n"),
+    )
+    .unwrap();
+    og().args(["build", "--deterministic", "-q", root])
+        .assert()
+        .success();
+
+    for (query, line) in [("loadSnapshot", 1), ("io", 132)] {
+        let (out, hits) = run_json(&["-q", "--no-semantic", "--json", "-n", "1", query, root]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(hits[0]["file"], "snapshot.rs");
+        assert_eq!(hits[0]["name"], query);
+        assert_eq!(hits[0]["line"], line);
+    }
+
+    let (out, hits) = run_json(&[
+        "-q",
+        "--no-semantic",
+        "--json",
+        "-n",
+        "2",
+        "loadSnapshot",
+        root,
+    ]);
+    assert!(out.status.success());
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["file"], "snapshot.rs");
+    assert_ne!(hits[1]["file"], "snapshot.rs");
+
+    let examples = tmp.path().join("examples");
+    let (out, hits) = run_json(&[
+        "-q",
+        "--no-semantic",
+        "--json",
+        "-n",
+        "1",
+        "loadSnapshot",
+        examples.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    assert_eq!(hits[0]["file"], "examples/usage.rs");
+}
+
 // --- scoping regressions (v0.0.3: starts_with("src/cli") matched src/cli_utils) ---
 
 #[test]

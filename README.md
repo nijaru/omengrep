@@ -111,7 +111,7 @@ Tree-sitter parses source files into AST blocks (functions, classes, methods). E
 2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero.
 3. **Trigram** — substring identifier matching (FTS5 trigram index over block names).
 
-At search time the channels fuse with RRF, then code-aware boosts (exact name, path, type) reorder. Everything runs locally on CPU; no server, no daemon.
+A bare query that matches a function, method, or class name exactly (including case) returns that definition ahead of partial matches. For other results, reciprocal rank fusion combines the three channels and code-aware boosts reorder them. Everything runs locally on CPU; no server, no daemon.
 
 ## Index format (`.og/`)
 

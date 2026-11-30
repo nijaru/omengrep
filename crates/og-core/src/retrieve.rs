@@ -93,6 +93,10 @@ pub(crate) fn search_with_signal(
     if eligible.is_empty() {
         return Ok((Vec::new(), false));
     }
+    let definitions = exact_definitions(&index.conn, query.trim(), k, &eligible)?;
+    if definitions.len() == k {
+        return Ok((hydrate(&index.conn, definitions)?, true));
+    }
     // Query preparation (ported): identifier split + synonym expansion.
     let split = crate::tokenize::split_identifiers(query);
     let expanded = crate::synonyms::expand_query(&split);
@@ -105,14 +109,24 @@ pub(crate) fn search_with_signal(
         Vec::new()
     };
 
-    let lexical_matched = !bm25_hits.is_empty() || !trigram_hits.is_empty();
+    let lexical_matched =
+        !definitions.is_empty() || !bm25_hits.is_empty() || !trigram_hits.is_empty();
 
     let channels: Vec<(f32, Channel)> =
         vec![(1.0, bm25_hits), (0.7, trigram_hits), (1.0, vector_hits)];
-    let fused = rrf_fuse(&channels, k);
+    let mut fused = rrf_fuse(&channels, k);
+    if !definitions.is_empty() {
+        let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
+        fused.retain(|(id, _)| !exact_ids.contains(id));
+    }
 
-    let mut results = hydrate(&index.conn, fused)?;
-    crate::boost::boost_results(&mut results, query);
+    let mut discovered = hydrate(&index.conn, fused)?;
+    crate::boost::boost_results(&mut discovered, query);
+    if definitions.is_empty() {
+        return Ok((discovered, lexical_matched));
+    }
+    let mut results = hydrate(&index.conn, definitions)?;
+    results.extend(discovered.into_iter().take(k - results.len()));
     Ok((results, lexical_matched))
 }
 
@@ -223,6 +237,55 @@ impl Candidates {
 }
 
 // --- channels ---
+
+/// A bare identifier may name a definition exactly. Look it up separately
+/// so no fuzzy shortlist can displace it. FTS narrows the rows; the name
+/// comparison is case-sensitive and excludes titles, filenames and mentions.
+fn exact_definitions(
+    conn: &Connection,
+    name: &str,
+    k: usize,
+    eligible: &Candidates,
+) -> Result<Channel> {
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        || !chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return Ok(Vec::new());
+    }
+    // Trigram MATCH cannot find names shorter than three characters.
+    let table = if name.chars().take(3).count() == 3 {
+        "block_trigram"
+    } else {
+        "block_fts"
+    };
+    let sql = format!(
+        "SELECT b.id FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
+         WHERE {table} MATCH ?1 AND b.name = ?2
+           AND b.block_type IN ('function', 'class', 'method')
+         ORDER BY b.file, b.start_line, b.id LIMIT ?3"
+    );
+    let limit = if eligible.unrestricted() {
+        k.min(i64::MAX as usize) as i64
+    } else {
+        -1
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params![fts_quote(name), name, limit])?;
+    let mut definitions = Vec::new();
+    while definitions.len() < k
+        && let Some(row) = rows.next()?
+    {
+        let id = row.get(0)?;
+        if eligible.contains(id) {
+            // Exact-name tier above the maximum boosted RRF score.
+            definitions.push((id, 1.0));
+        }
+    }
+    Ok(definitions)
+}
 
 /// BM25 over identifier-split terms, OR-matched (mem lesson 08e9fe4:
 /// partial matches rank; full matches rank above partial).
