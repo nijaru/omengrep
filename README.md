@@ -11,7 +11,13 @@ Use `rg` for exact strings or every occurrence of a pattern. Use `og` for ranked
 
 ## Install
 
-Check the [GitHub releases](https://github.com/nijaru/omengrep/releases) for prebuilt binaries, or run `cargo install --locked omengrep` for the published crate. To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
+Install `og` from crates.io:
+
+```bash
+cargo install omengrep
+```
+
+For a prebuilt binary, see the [GitHub releases](https://github.com/nijaru/omengrep/releases). To build the current checkout, use the pinned Rust toolchain (`rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/nijaru/omengrep && cd omengrep
