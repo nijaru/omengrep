@@ -126,7 +126,7 @@ A bare query that matches a function, method, or class name exactly (including c
         └── manifest.json    # model identity, dims, schema version
 ```
 
-Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Fingerprint diffing re-embeds only changed files on rebuild.
+Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Incremental builds compare file metadata first, then read and re-embed only new or changed files.
 
 **Upgrading:** run `og build` to regenerate an incompatible index, including indexes from earlier builds that used the old text chunker. You can reclaim space used by legacy index files with `og clean`.
 

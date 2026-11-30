@@ -30,22 +30,16 @@ pub fn run(path: &Path) -> Result<()> {
 
     // Staleness: the same check searches auto-applies. Status is where a
     // human inspects, so say whether the index is fresh.
-    let freshness = match index::needs_update(&root) {
+    let freshness = match idx.needs_update(&root) {
         Ok(true) => "stale (any search refreshes it, or run: og build)",
         Ok(false) => "up to date",
         // A failed scan is a real condition, not 'fresh' — say so.
         Err(_) => "unknown (scan failed)",
     };
 
-    // Generation name is hash(content+model+schema); read CURRENT for
-    // the actual dir, then measure it. (Reconstructing from the manifest
-    // content_hash alone is wrong — status printed "?" when I tried.)
-    let og_dir = root.join(index::INDEX_DIR);
-    let gen_name = std::fs::read_to_string(og_dir.join("CURRENT"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let gen_dir = og_dir.join("generations").join(&gen_name);
-    let size = dir_size(&gen_dir)
+    let gen_dir = idx.generation_dir();
+    let gen_name = gen_dir.file_name().unwrap_or_default().to_string_lossy();
+    let size = dir_size(gen_dir)
         .map(human_size)
         .unwrap_or_else(|| "?".into());
 

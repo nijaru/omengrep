@@ -105,6 +105,9 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
   (diff happens against the previous catalog first): ~80ms → ~70ms on
   this repo, and nothing mutates a published generation when the tree
   is unchanged.
+- Status, builds, and search refresh use the same file comparison. In
+  the usual uncontended refresh, og walks the tree once, reads only new
+  or changed files, and leaves the published index intact if a read fails.
 
 ## [0.0.3] - 2026-04-26
 

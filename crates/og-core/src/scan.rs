@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::Result;
-use ignore::{WalkBuilder, WalkState};
+use anyhow::{Context, Result};
+use ignore::WalkBuilder;
+use rayon::prelude::*;
 
 /// Maximum file size to index (1MB).
 const MAX_FILE_SIZE: u64 = 1_000_000;
@@ -135,9 +136,6 @@ const SENSITIVE_PATTERNS: &[&str] = &[
     ".sql.bz2",
 ];
 
-/// Metadata for a scanned file: (file_size, mtime_ns).
-pub type FileMetadata = (u64, u64);
-
 /// Check if a file path should be skipped during scanning.
 fn should_skip(path: &Path) -> bool {
     let name = match path.file_name().and_then(|n| n.to_str()) {
@@ -173,137 +171,155 @@ fn should_skip(path: &Path) -> bool {
     false
 }
 
-/// Build a directory walker with standard filtering options.
-fn build_walker(root: &Path) -> ignore::Walk {
-    WalkBuilder::new(root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .follow_links(false)
-        .max_filesize(Some(MAX_FILE_SIZE))
-        .build()
+struct Candidate {
+    path: PathBuf,
+    relative: String,
+    mtime: i64,
+    tracked: bool,
 }
 
-/// Scan directory tree for file metadata only (no content reads).
-/// Returns path -> (file_size, mtime_ns) for each eligible path.
-pub fn scan_metadata(root: &Path) -> Result<HashMap<PathBuf, FileMetadata>> {
-    let mut results = HashMap::new();
+/// One metadata comparison against an index generation. An untracked
+/// candidate might be non-text and needs a read before it counts as stale.
+pub(crate) struct Plan {
+    candidates: Vec<Candidate>,
+    removed: Vec<String>,
+    unchanged: usize,
+}
 
-    for entry in build_walker(root) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+pub(crate) struct SourceFile {
+    pub path: String,
+    pub source: String,
+    pub mtime: i64,
+}
+
+pub(crate) struct Changes {
+    pub changed: Vec<SourceFile>,
+    pub removed: Vec<String>,
+    pub unchanged: usize,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
+impl Plan {
+    /// Status can stop at a known change without loading affected files.
+    pub fn is_stale(&self) -> Result<bool> {
+        if !self.removed.is_empty() || self.candidates.iter().any(|file| file.tracked) {
+            return Ok(true);
+        }
+        for file in &self.candidates {
+            if read_text(&file.path)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Only candidates with a differing or missing fingerprint are read.
+    pub fn load(self) -> Result<Changes> {
+        let mut changes = Changes {
+            changed: Vec::new(),
+            removed: self.removed,
+            unchanged: self.unchanged,
         };
-
-        if entry.file_type().is_none_or(|ft| !ft.is_file()) {
-            continue;
+        let read = |file: Candidate| {
+            let source = read_text(&file.path)?;
+            Ok::<_, anyhow::Error>((file, source))
+        };
+        let files = if self.candidates.len() <= 1 {
+            self.candidates
+                .into_iter()
+                .map(read)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.candidates
+                .into_par_iter()
+                .map(read)
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (file, source) in files {
+            if let Some(source) = source {
+                changes.changed.push(SourceFile {
+                    path: file.relative,
+                    source,
+                    mtime: file.mtime,
+                });
+            } else if file.tracked {
+                changes.removed.push(file.relative);
+            }
         }
-
-        let path = entry.path();
-        if should_skip(path) {
-            continue;
-        }
-
-        if let Ok(meta) = std::fs::metadata(path) {
-            let size = meta.len();
-            let mtime = metadata_mtime(&meta);
-            results.insert(path.to_path_buf(), (size, mtime));
-        }
+        Ok(changes)
     }
-
-    Ok(results)
 }
 
-/// Get mtime for a single file path.
-pub fn file_mtime(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .map(|m| metadata_mtime(&m))
-        .unwrap_or(0)
-}
-
-fn metadata_mtime(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as u64)
-        .unwrap_or(0)
-}
-
-/// Read a text file using an already-captured mtime.
-pub fn read_text(path: &Path, mtime: u64) -> Option<(String, u64)> {
-    let raw = std::fs::read(path).ok()?;
-
-    // Binary detection: null byte in first 8192 bytes
-    let check_len = raw.len().min(8192);
-    if raw[..check_len].contains(&0) {
-        return None;
-    }
-
-    String::from_utf8(raw).ok().map(|content| (content, mtime))
-}
-
-/// Scan directory tree for text files, returning path -> (content, mtime).
-/// mtime is captured before reading content so it's never newer than what was read.
-/// Scan outcome: indexed files plus how many were excluded by ignore
-/// rules (gitignore/global/exclude) — surfaced so builds can report it.
-pub struct ScanResult {
-    pub files: HashMap<PathBuf, (String, u64)>,
-    pub ignored: usize,
-}
-
-pub fn scan(root: &Path) -> Result<ScanResult> {
-    let (tx, rx) = std::sync::mpsc::channel();
-
+pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Result<Plan> {
+    let mut unchanged = 0;
+    let mut candidates = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .follow_links(false)
-        .max_filesize(Some(MAX_FILE_SIZE))
-        .build_parallel();
-
-    walker.run(|| {
-        let tx = tx.clone();
-        Box::new(move |result| {
-            let entry = match result {
-                Ok(e) => e,
-                Err(_) => return WalkState::Continue,
-            };
-
-            if entry.file_type().is_none_or(|ft| !ft.is_file()) {
-                return WalkState::Continue;
+        .build();
+    for entry in walker {
+        let entry = entry.with_context(|| format!("scanning {}", root.display()))?;
+        let path = entry.path();
+        if entry.file_type().is_none_or(|ft| !ft.is_file()) || should_skip(path) {
+            continue;
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading metadata for {}", path.display()));
             }
-
-            let path = entry.path();
-            if should_skip(path) {
-                return WalkState::Continue;
-            }
-
-            // Stat before read so mtime is never newer than the content we index
-            let mtime = file_mtime(path);
-
-            let Some(data) = read_text(path, mtime) else {
-                return WalkState::Continue;
-            };
-
-            let _ = tx.send((path.to_path_buf(), data));
-            WalkState::Continue
-        })
-    });
-
-    drop(tx);
-
-    let mut results = HashMap::new();
-    for (path, data) in rx {
-        results.insert(path, data);
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
+            continue;
+        }
+        let relative = path.strip_prefix(root)?.to_string_lossy();
+        let prior = previous.remove(relative.as_ref());
+        let mtime = metadata_mtime(&meta);
+        if prior == Some((meta.len() as i64, mtime)) {
+            unchanged += 1;
+        } else {
+            candidates.push(Candidate {
+                path: path.to_path_buf(),
+                relative: relative.into_owned(),
+                mtime,
+                tracked: prior.is_some(),
+            });
+        }
     }
-
-    Ok(ScanResult {
-        files: results,
-        ignored: count_ignored(root),
+    Ok(Plan {
+        candidates,
+        removed: previous.into_keys().collect(),
+        unchanged,
     })
+}
+
+fn metadata_mtime(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if raw.len() as u64 > MAX_FILE_SIZE || raw[..raw.len().min(8192)].contains(&0) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(raw).ok())
 }
 
 /// Whether ignore rules (gitignore/exclude files) are present in the tree.
@@ -311,7 +327,7 @@ pub fn scan(root: &Path) -> Result<ScanResult> {
 /// exact count is not observable from the walk itself; this detects the
 /// common case (ignore files exist) so builds can tell users their
 /// .gitignore is being honored rather than silently filtering.
-fn count_ignored(root: &Path) -> usize {
+pub(crate) fn count_ignore_files(root: &Path) -> usize {
     let mut n = 0;
     for name in [".gitignore", ".ignore", ".git/info/exclude"] {
         let p = if name == ".git/info/exclude" {

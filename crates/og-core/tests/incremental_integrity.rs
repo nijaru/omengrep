@@ -200,6 +200,87 @@ fn rebuild_only_embeds_changed_sources() {
     assert_ne!(index_dir_generation(root), original);
 }
 
+#[test]
+fn freshness_tracks_text_binary_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("payload");
+    build(root);
+    std::fs::write(&file, b"binary\0data").unwrap();
+    let original = Index::open(root).unwrap();
+    assert!(!original.needs_update(root).unwrap());
+    assert_eq!(
+        index::open_fresh(root, true).unwrap().generation_dir(),
+        original.generation_dir()
+    );
+
+    write(&file, "resolvablepayload\n");
+    assert!(original.needs_update(root).unwrap());
+    let text = index::open_fresh(root, true).unwrap();
+    assert_eq!(text.manifest.files, 1);
+    assert_eq!(
+        retrieve::search(&text, "resolvablepayload", 1, false)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    std::fs::write(&file, b"binary\0data").unwrap();
+    assert!(text.needs_update(root).unwrap());
+    let binary = index::open_fresh(root, true).unwrap();
+    assert_eq!(binary.manifest.files, 0);
+    assert!(
+        retrieve::search(&binary, "resolvablepayload", 1, false)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!binary.needs_update(root).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn refresh_reads_changed_sources_without_rereading_unchanged_ones() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stable = root.join("stable.rs");
+    let edited = root.join("edited.rs");
+    write(&stable, "fn preserved_symbol() {}\n");
+    write(&edited, "fn old_symbol() {}\n");
+    build(root);
+
+    let chmod =
+        |mode| std::fs::set_permissions(&stable, std::fs::Permissions::from_mode(mode)).unwrap();
+    chmod(0o000);
+    if std::fs::File::open(&stable).is_ok() {
+        // Privileged CI users can bypass permission checks.
+        chmod(0o600);
+        return;
+    }
+    write(&edited, "fn new_updated_symbol() {}\n");
+    let refreshed = index::open_fresh(root, true).unwrap();
+    assert_eq!(refreshed.manifest.files, 2);
+    for name in ["preserved_symbol", "new_updated_symbol"] {
+        let hits = retrieve::search(&refreshed, name, 1, false).unwrap();
+        assert_eq!(hits[0].name, name);
+    }
+
+    chmod(0o600);
+    write(&stable, "fn changed_preserved_symbol() {}\n");
+    chmod(0o000);
+    let failed = index::open_fresh(root, true);
+    chmod(0o600);
+    assert!(
+        failed.is_err(),
+        "an unreadable changed file must not become a deletion"
+    );
+    assert_eq!(
+        Index::open(root).unwrap().generation_dir(),
+        refreshed.generation_dir()
+    );
+}
+
 fn index_dir_generation(root: &Path) -> String {
     std::fs::read_to_string(root.join(".og").join("CURRENT"))
         .unwrap()

@@ -78,27 +78,28 @@ pub struct ScopedIndex {
 pub fn open_scoped(path: &Path, quiet: bool) -> Result<ScopedIndex> {
     let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let (index_root, found) = index::find_index_root(&start);
-    if !found {
-        if crate::search::auto_build_enabled() {
-            let embedder = crate::model::default_embedder()?;
-            index::build_with(&start, embedder.as_ref(), false, index::Incremental::Auto)?;
-        } else {
-            anyhow::bail!(
-                "No index found. Run 'og build' first.\nTip: OG_AUTO_BUILD=1 enables auto-indexing."
-            );
-        }
-    }
-
-    if found && let Ok(true) = index::update_if_stale(&index_root, quiet) {
-        eprintln!("Index updated");
-    }
+    let index = if found {
+        index::open_fresh(&index_root, quiet)?
+    } else if crate::search::auto_build_enabled() {
+        let embedder = crate::model::default_embedder()?;
+        index::build_with(
+            &index_root,
+            embedder.as_ref(),
+            quiet,
+            index::Incremental::Auto,
+        )?;
+        Index::open(&index_root)?
+    } else {
+        anyhow::bail!(
+            "No index found. Run 'og build' first.\nTip: OG_AUTO_BUILD=1 enables auto-indexing."
+        );
+    };
 
     let scope = start
         .strip_prefix(&index_root)
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty());
-    let index = Index::open(&index_root)?;
     Ok(ScopedIndex {
         index_root,
         scope,

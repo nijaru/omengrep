@@ -24,10 +24,8 @@ pub fn run_search(
         .canonicalize()
         .with_context(|| format!("opening search path {}", path.display()))?;
     let (mut index_root, found) = index::find_index_root(&start);
-    if found {
-        if index::update_if_stale(&index_root, quiet)? {
-            eprintln!("Index updated");
-        }
+    let idx = if found {
+        index::open_fresh(&index_root, quiet)?
     } else if auto_build_enabled() {
         if start.is_file() {
             index_root = start
@@ -42,13 +40,12 @@ pub fn run_search(
             quiet,
             index::Incremental::Auto,
         )?;
+        Index::open(&index_root)?
     } else {
         anyhow::bail!(
             "No index found. Run 'og build' first.\nTip: OG_AUTO_BUILD=1 enables auto-indexing."
         );
-    }
-
-    let idx = Index::open(&index_root)?;
+    };
     let scope = Scope::within(&index_root, &start)?;
     retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)
 }
@@ -77,11 +74,7 @@ pub fn run_similar(
         anyhow::bail!("No index found. Run 'og build' first.");
     }
 
-    if index::update_if_stale(&index_root, quiet)? {
-        eprintln!("Index updated");
-    }
-
-    let idx = Index::open(&index_root)?;
+    let idx = index::open_fresh(&index_root, quiet)?;
     let scope = match path {
         Some(path) => Scope::within(&index_root, &path.canonicalize()?)?,
         None => Scope::All,

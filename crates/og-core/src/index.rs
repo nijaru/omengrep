@@ -29,6 +29,7 @@ pub const INDEX_DIR: &str = ".og";
 
 /// A published, opened index generation ready for search.
 pub struct Index {
+    dir: PathBuf,
     pub manifest: Manifest,
     pub conn: rusqlite::Connection,
     pub vectors: VectorStore,
@@ -77,10 +78,20 @@ impl Index {
             "vector store is missing rows"
         );
         Ok(Self {
+            dir: dir.to_path_buf(),
             manifest,
             conn,
             vectors,
         })
+    }
+
+    pub fn generation_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Check freshness against this opened snapshot without loading the model.
+    pub fn needs_update(&self, index_root: &Path) -> Result<bool> {
+        source_plan(index_root, Some(self))?.is_stale()
     }
 }
 
@@ -88,14 +99,18 @@ fn valid_generation_name(name: &str) -> bool {
     name.starts_with("g-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn lock_writer(og_dir: &Path) -> Result<std::fs::File> {
+fn open_writer_lock(og_dir: &Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(og_dir)?;
-    let file = std::fs::OpenOptions::new()
+    Ok(std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(og_dir.join("LOCK"))?;
+        .open(og_dir.join("LOCK"))?)
+}
+
+fn lock_writer(og_dir: &Path) -> Result<std::fs::File> {
+    let file = open_writer_lock(og_dir)?;
     file.lock().context("locking index for writing")?;
     Ok(file)
 }
@@ -174,34 +189,18 @@ pub fn build_with(
         .canonicalize()
         .with_context(|| format!("index root {} does not exist", root.display()))?;
     anyhow::ensure!(root.is_dir(), "index root must be a directory");
-    let _lock = lock_writer(&root.join(INDEX_DIR))?;
-    build_locked(&root, embedder, quiet, mode)
-}
-
-fn build_locked(
-    root: &Path,
-    embedder: &dyn Embedder,
-    quiet: bool,
-    mode: Incremental,
-) -> Result<IndexStats> {
     let og_dir = root.join(INDEX_DIR);
-    let generations = og_dir.join("generations");
-    std::fs::create_dir_all(&generations)?;
-
-    let staging = generations.join(".staging");
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-
+    let _lock = lock_writer(&og_dir)?;
     let previous = current_generation(&og_dir);
-    let base = previous.as_ref().and_then(|name| {
-        let dir = generations.join(name);
-        let idx = Index::open_generation(&dir).ok()?;
-        (mode == Incremental::Auto
-            && idx.manifest.model_id == embedder.id()
-            && idx.manifest.dims == embedder.dims())
-        .then_some((dir, idx))
-    });
+    let base = if mode == Incremental::Auto {
+        previous.as_ref().and_then(|name| {
+            let idx = Index::open_generation(&og_dir.join("generations").join(name)).ok()?;
+            (idx.manifest.model_id == embedder.id() && idx.manifest.dims == embedder.dims())
+                .then_some(idx)
+        })
+    } else {
+        None
+    };
     if !quiet && previous.is_some() && base.is_none() {
         if mode == Incremental::Force {
             eprintln!("Rebuilding (forced)");
@@ -210,45 +209,60 @@ fn build_locked(
         }
     }
 
-    let scan::ScanResult { files, ignored } = scan::scan(root)?;
+    let changes = source_plan(&root, base.as_ref())?.load()?;
+    publish(&root, base, changes, embedder, quiet)
+}
+
+fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
+    let previous = base
+        .map(|idx| catalog::file_fingerprints(&idx.conn))
+        .transpose()?
+        .unwrap_or_default();
+    scan::plan(root, previous)
+}
+
+/// Apply changes against their base while the caller holds the writer lock.
+fn publish(
+    root: &Path,
+    base: Option<Index>,
+    changes: scan::Changes,
+    embedder: &dyn Embedder,
+    quiet: bool,
+) -> Result<IndexStats> {
+    let og_dir = root.join(INDEX_DIR);
+    let generations = og_dir.join("generations");
+    std::fs::create_dir_all(&generations)?;
+    let staging = generations.join(".staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
     if !quiet {
+        let ignored = scan::count_ignore_files(root);
         eprintln!(
             "Scanned {} files ({ignored} ignore files in effect)",
-            files.len()
+            changes.unchanged + changes.changed.len()
         );
     }
-
-    let mut deleted = match &base {
-        Some((_, idx)) => catalog::file_fingerprints(&idx.conn)?,
-        None => Default::default(),
-    };
-    let mut changed = Vec::new();
-    for (path, (source, mtime)) in files {
-        let path = rel_path(root, &path)?;
-        if deleted.remove(&path) != Some((source.len() as i64, mtime as i64)) {
-            changed.push(SourceFile {
-                path,
-                source,
-                mtime: mtime as i64,
-            });
-        }
-    }
-    if let Some((_, idx)) = &base
-        && changed.is_empty()
-        && deleted.is_empty()
+    if let Some(idx) = &base
+        && changes.is_empty()
     {
         if !quiet {
             eprintln!("Index up to date");
         }
         return stats_from_conn(&idx.conn);
     }
+    let scan::Changes {
+        changed,
+        removed: mut deleted,
+        ..
+    } = changes;
 
     let dims = embedder.dims();
     let t0 = std::time::Instant::now();
     std::fs::create_dir(&staging)?;
     let catalog_path = staging.join("catalog.sqlite");
     let vectors_path = staging.join("vectors-000.bin");
-    let (conn, mut vectors) = if let Some((dir, _)) = base {
+    let (conn, mut vectors) = if let Some(base) = base {
         if !quiet {
             eprintln!(
                 "Updating {} changed, {} removed",
@@ -256,8 +270,8 @@ fn build_locked(
                 deleted.len()
             );
         }
-        std::fs::copy(dir.join("catalog.sqlite"), &catalog_path)?;
-        std::fs::copy(dir.join("vectors-000.bin"), &vectors_path)?;
+        std::fs::copy(base.dir.join("catalog.sqlite"), &catalog_path)?;
+        std::fs::copy(base.dir.join("vectors-000.bin"), &vectors_path)?;
         (
             catalog::open(&catalog_path)?,
             VectorWriter::open_existing(&vectors_path, dims)?,
@@ -268,7 +282,6 @@ fn build_locked(
         (conn, VectorWriter::create(&vectors_path, dims)?)
     };
 
-    let mut deleted: Vec<_> = deleted.into_keys().collect();
     deleted.sort_unstable();
     for path in deleted {
         vectors.zero_rows(&catalog::delete_file(&conn, &path)?)?;
@@ -353,60 +366,57 @@ fn build_locked(
     Ok(stats)
 }
 
-/// Check file metadata for changes without loading the model. Only
-/// uncatalogued paths need a content read to distinguish text from binaries.
-pub fn needs_update(index_root: &Path) -> Result<bool> {
+/// Open a generation for a read command, refreshing it if necessary.
+/// A warm search does not take the writer lock. The optimistic diff is
+/// reusable only if its generation is still current and we did not wait
+/// behind a competing writer.
+pub fn open_fresh(index_root: &Path, quiet: bool) -> Result<Index> {
     let idx = Index::open(index_root)?;
-    needs_update_at(index_root, &idx)
+    let changes = source_plan(index_root, Some(&idx))?.load()?;
+    if changes.is_empty() {
+        return Ok(idx);
+    }
+    refresh(index_root, idx, changes, quiet)
 }
 
-fn needs_update_at(index_root: &Path, idx: &Index) -> Result<bool> {
-    let catalog_fp = catalog::file_fingerprints(&idx.conn)?;
-
-    let on_disk = crate::scan::scan_metadata(index_root)?;
-    let root = index_root;
-    let mut disk_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (abs, (size, mtime)) in &on_disk {
-        let Ok(rel) = abs.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().into_owned();
-        match catalog_fp.get(&rel) {
-            Some(&(s, m)) if s == *size as i64 && m == *mtime as i64 => {}
-            // The metadata walk cannot identify extensionless binaries
-            // and invalid UTF-8. Confirm uncatalogued files are indexable.
-            None if scan::read_text(abs, *mtime).is_none() => continue,
-            _ => return Ok(true), // new or changed
+fn refresh(
+    index_root: &Path,
+    mut idx: Index,
+    mut changes: scan::Changes,
+    quiet: bool,
+) -> Result<Index> {
+    let og_dir = index_root.join(INDEX_DIR);
+    let lock = open_writer_lock(&og_dir)?;
+    let waited = match lock.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            lock.lock().context("locking index for refresh")?;
+            true
         }
-        disk_rel.insert(rel);
-    }
-    for rel in catalog_fp.keys() {
-        if !disk_rel.contains(rel) {
-            return Ok(true); // deleted
+        Err(e) => return Err(e).context("locking index for refresh"),
+    };
+    if waited
+        || current_generation(&og_dir)
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+            != idx.dir.file_name()
+    {
+        idx = Index::open(index_root)?;
+        changes = source_plan(index_root, Some(&idx))?.load()?;
+        if changes.is_empty() {
+            return Ok(idx);
         }
-    }
-    Ok(false)
-}
-
-/// Auto-update before search (v0.0.3 behavior): if the catalog is stale,
-/// run an incremental build in the index's pinned model space. Returns
-/// whether a rebuild happened. Propagate errors rather than silently
-/// answering from an index we could not refresh.
-pub fn update_if_stale(index_root: &Path, quiet: bool) -> Result<bool> {
-    if !needs_update(index_root)? {
-        return Ok(false);
-    }
-    let _lock = lock_writer(&index_root.join(INDEX_DIR))?;
-    // Recheck under the writer lock, including the model identity: a build
-    // may have made the index current or selected another model.
-    let idx = Index::open(index_root)?;
-    if !needs_update_at(index_root, &idx)? {
-        return Ok(false);
     }
     let embedder = crate::model::embedder_for(&idx.manifest.model_id)?;
-    drop(idx);
-    build_locked(index_root, embedder.as_ref(), quiet, Incremental::Auto)?;
-    Ok(true)
+    anyhow::ensure!(
+        embedder.dims() == idx.manifest.dims,
+        "index model dimension mismatch — run 'og build --force'"
+    );
+    publish(index_root, Some(idx), changes, embedder.as_ref(), quiet)?;
+    if !quiet {
+        eprintln!("Index updated");
+    }
+    Index::open(index_root)
 }
 
 /// Current generation dir name, if any.
@@ -417,16 +427,10 @@ fn current_generation(og_dir: &Path) -> Option<String> {
         .filter(|s| valid_generation_name(s))
 }
 
-struct SourceFile {
-    path: String,
-    source: String,
-    mtime: i64,
-}
-
 fn store_files(
     conn: &rusqlite::Connection,
     vectors: &mut VectorWriter,
-    mut files: Vec<SourceFile>,
+    mut files: Vec<scan::SourceFile>,
     embedder: &dyn Embedder,
 ) -> Result<()> {
     // Stable insertion order makes score ties reproducible across fresh builds.
@@ -468,14 +472,6 @@ fn stats_from_conn(conn: &rusqlite::Connection) -> Result<IndexStats> {
     })
 }
 
-fn rel_path(root: &Path, path: &Path) -> Result<String> {
-    Ok(path
-        .strip_prefix(root)
-        .with_context(|| format!("stripping prefix from {}", path.display()))?
-        .to_string_lossy()
-        .into_owned())
-}
-
 fn compute_content_hash(conn: &rusqlite::Connection) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut stmt = conn.prepare("SELECT path, size, mtime, hash FROM files ORDER BY path")?;
@@ -511,4 +507,35 @@ fn gc_generations(og_dir: &Path, keep: usize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index::{Index, build, refresh, source_plan};
+    use crate::model::DeterministicEmbedder;
+    use crate::retrieve;
+
+    #[test]
+    fn refresh_discards_plan_when_another_writer_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let model = DeterministicEmbedder::default();
+        let file = root.join("sample.rs");
+        std::fs::write(&file, "fn original() {}\n").unwrap();
+        build(root, &model, true).unwrap();
+        let original = Index::open(root).unwrap();
+
+        std::fs::write(&file, "fn intermediate() {}\n").unwrap();
+        let pending = source_plan(root, Some(&original)).unwrap().load().unwrap();
+        assert!(!pending.is_empty());
+
+        std::fs::write(&file, "fn published_later() {}\n").unwrap();
+        build(root, &model, true).unwrap();
+        let current = Index::open(root).unwrap();
+        assert_ne!(original.generation_dir(), current.generation_dir());
+        let refreshed = refresh(root, original, pending, true).unwrap();
+        assert_eq!(refreshed.generation_dir(), current.generation_dir());
+        let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
+        assert_eq!(hits[0].name, "published_later");
+    }
 }

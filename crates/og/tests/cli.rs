@@ -200,10 +200,23 @@ fn incremental_update_on_search() {
     )
     .unwrap();
 
-    // Search auto-updates the stale index first (v0.0.3 behavior, kept).
-    og().args(["-q", "hello_world", tmp.path().to_str().unwrap()])
+    let root = tmp.path().to_str().unwrap();
+    og().args(["hello_world", root])
         .assert()
+        .success()
+        .stdout(predicate::str::contains("new_file.py"))
         .stderr(predicate::str::contains("Index updated"));
+
+    std::fs::write(
+        tmp.path().join("new_file.py"),
+        "def hello_again():\n    print('refresh quietly')\n",
+    )
+    .unwrap();
+    og().args(["-q", "hello_again", root])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("new_file.py"))
+        .stderr("");
 }
 
 #[test]
