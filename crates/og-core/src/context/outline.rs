@@ -9,7 +9,7 @@ use owo_colors::Style;
 use serde::Serialize;
 
 use crate::context::BlockRow;
-use crate::output::{color_enabled, display_paths, output_style};
+use crate::output::{color_enabled, display_paths, output_style, printable};
 
 /// One block in an outline listing (1-based lines, matching v0.0.3 output).
 #[derive(Clone, Serialize)]
@@ -94,18 +94,22 @@ pub fn print_default(root: &Path, files: &[OutlineFile]) -> io::Result<()> {
     let dim = style(Style::new().dimmed());
     let mut out = io::stdout().lock();
     for file in files {
-        writeln!(out, "{}", bold.style(path(&file.file).display()))?;
+        writeln!(
+            out,
+            "{}",
+            bold.style(printable(&path(&file.file).to_string_lossy(), false))
+        )?;
         for entry in &file.blocks {
             writeln!(
                 out,
                 "  {:>5}  {:<12}  {}",
                 entry.line,
-                dim.style(&entry.block_type),
-                entry.name
+                dim.style(printable(&entry.block_type, false)),
+                printable(&entry.name, false)
             )?;
             if let Some(skeleton) = &entry.skeleton {
                 for line in skeleton.lines() {
-                    writeln!(out, "         {}", dim.style(line))?;
+                    writeln!(out, "         {}", dim.style(printable(line, true)))?;
                 }
             }
         }

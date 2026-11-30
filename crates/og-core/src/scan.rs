@@ -302,13 +302,17 @@ pub(crate) fn plan(
                 budget.bytes / (1024 * 1024)
             );
         }
-        let relative = path.strip_prefix(root)?.to_string_lossy();
-        let prior = previous.remove(relative.as_ref());
+        // Catalog paths are UTF-8. Lossy conversion aliases distinct paths
+        // (including descendants of non-UTF-8 directories).
+        let Some(relative) = path.strip_prefix(root)?.to_str() else {
+            return Ok(());
+        };
+        let prior = previous.remove(relative);
         if prior == Some(fingerprint) {
             unchanged += 1;
         } else {
             candidates.push(Candidate {
-                relative: relative.into_owned(),
+                relative: relative.to_owned(),
                 path,
                 fingerprint,
                 tracked: prior.is_some(),
@@ -420,10 +424,11 @@ fn read_text(candidate: &Candidate, bounded: bool) -> Result<Option<String>> {
     } else {
         MAX_FILE_SIZE
     };
-    let mut raw = Vec::with_capacity(candidate.fingerprint.size as usize);
-    file.take(limit + 1)
-        .read_to_end(&mut raw)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let Some(raw) = read_source(file, candidate.fingerprint.size as usize, limit + 1)
+        .with_context(|| format!("reading {}", path.display()))?
+    else {
+        return Ok(None);
+    };
     if raw.len() as u64 > limit {
         anyhow::ensure!(
             !bounded,
@@ -432,10 +437,23 @@ fn read_text(candidate: &Candidate, bounded: bool) -> Result<Option<String>> {
         );
         return Ok(None);
     }
-    if raw[..raw.len().min(8192)].contains(&0) {
+    Ok(String::from_utf8(raw).ok())
+}
+
+fn read_source(input: impl Read, file_size: usize, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    const SNIFF_BYTES: usize = 8192;
+    let mut reader = input.take(limit);
+    let mut raw = Vec::with_capacity(file_size.min(SNIFF_BYTES));
+    let mut prefix = (&mut reader).take(SNIFF_BYTES as u64);
+    prefix.read_to_end(&mut raw)?;
+    if raw.contains(&0) {
         return Ok(None);
     }
-    Ok(String::from_utf8(raw).ok())
+    if prefix.limit() == 0 {
+        raw.reserve(file_size.saturating_sub(raw.len()));
+        reader.read_to_end(&mut raw)?;
+    }
+    Ok(Some(raw))
 }
 
 /// Whether ignore rules (gitignore/exclude files) are present in the tree.
@@ -462,7 +480,50 @@ pub(crate) fn count_ignore_files(root: &Path) -> usize {
 mod tests {
     use std::path::Path;
 
-    use crate::scan::{Budget, METADATA_BATCH, PARALLEL_MIN_TRACKED, plan, should_skip};
+    use crate::scan::{
+        Budget, METADATA_BATCH, PARALLEL_MIN_TRACKED, plan, read_source, should_skip,
+    };
+
+    #[test]
+    fn opaque_binary_files_only_read_the_prefix() {
+        let mut bytes = vec![b'x'; 24_000];
+        bytes[1024] = 0;
+        let mut input = std::io::Cursor::new(&bytes);
+        assert!(
+            read_source(&mut input, bytes.len(), bytes.len() as u64 + 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(input.position(), 8192);
+
+        bytes[1024] = b'y';
+        let text = read_source(&bytes[..], bytes.len(), bytes.len() as u64 + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn different_non_utf8_directories_do_not_alias() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for byte in [0xfe, 0xff] {
+            let name = [b'd', byte];
+            let subdir = root.join(std::ffi::OsStr::from_bytes(&name));
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::write(subdir.join("source.rs"), "fn opaque_path() {}").unwrap();
+        }
+        std::fs::write(root.join("visible.rs"), "fn visible_path() {}").unwrap();
+        let changes = plan(root, Default::default(), None)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(changes.changed.len(), 1);
+        assert_eq!(changes.changed[0].path, "visible.rs");
+    }
 
     #[test]
     fn filename_rules_keep_case_insensitive_suffixes() {

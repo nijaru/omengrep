@@ -27,6 +27,8 @@ Flags:
                            (default: 10)
   -j, --json               JSON output
   -l, --files-only         List files only
+  -0, --null               Separate file paths with NUL instead of newlines
+                           (requires -l)
       --no-content         JSON output without source content
   -q, --quiet              Suppress progress
   -t, --type <TYPE>        Filter file types (py,js,ts)
@@ -55,6 +57,8 @@ Flags:
                            (default: 10)
   -j, --json               JSON output
   -l, --files-only         List files only
+  -0, --null               Separate file paths with NUL instead of newlines
+                           (requires -l)
       --no-content         JSON output without source content
   -q, --quiet              Suppress progress
   -t, --type <TYPE>        Filter file types (py,js,ts)

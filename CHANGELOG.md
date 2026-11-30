@@ -51,6 +51,11 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 
 ### Fixed
 
+- Distinct non-UTF-8 paths no longer collapse into one indexed file. The
+  index skips unrepresentable paths and checks only the first 8 KiB of
+  files it can already identify as binary.
+- Human-readable results escape embedded control characters. Use `-l -0`
+  for unambiguous filenames in scripts, including names with newlines.
 - Build validates its path before loading the model. Invalid status,
   outline, context, and clean paths no longer fall back to an ancestor.
 - Clean preserves unrelated files. Builds and cleanup refuse a symlinked

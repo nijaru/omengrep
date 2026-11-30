@@ -522,6 +522,43 @@ fn search_files_only() {
         .stdout(predicate::str::contains("auth.py"));
 }
 
+#[cfg(unix)]
+#[test]
+fn terminal_output_escapes_controls_but_machine_formats_keep_exact_paths() {
+    let tmp = TempDir::new().unwrap();
+    let file = "retry\nnotes.txt";
+    let source = "retry status\u{1b}\n";
+    std::fs::write(tmp.path().join(file), source).unwrap();
+    let display = og()
+        .current_dir(tmp.path())
+        .env_remove("CLICOLOR_FORCE")
+        .args(["--no-semantic", "-q", "retry"])
+        .assert()
+        .success();
+    let out = String::from_utf8_lossy(&display.get_output().stdout);
+    assert!(out.starts_with("retry\\nnotes.txt:1"));
+    assert!(!out.contains('\u{1b}'));
+    assert!(out.contains("retry status\\u{1b}"));
+
+    og().current_dir(tmp.path())
+        .args(["--no-semantic", "-q", "-l", "-0", "retry"])
+        .assert()
+        .success()
+        .stdout("retry\nnotes.txt\0");
+    og().current_dir(tmp.path())
+        .args(["--no-semantic", "-q", "-0", "retry"])
+        .assert()
+        .code(2);
+    let json = og()
+        .current_dir(tmp.path())
+        .args(["--no-semantic", "-q", "--json", "retry"])
+        .assert()
+        .success();
+    let hits: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    assert_eq!(hits[0]["file"], file);
+    assert_eq!(hits[0]["content"], source);
+}
+
 #[test]
 fn search_type_filter() {
     let tmp = build_fixture_index();

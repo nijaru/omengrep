@@ -48,6 +48,10 @@ struct SearchOptions {
     #[usage(short = 'l', long, conflicts("--json", "--no-content"))]
     files_only: bool,
 
+    /// Separate file paths with NUL instead of newlines (requires -l)
+    #[usage(short = '0', long, name = "null", requires("--files-only"))]
+    nul: bool,
+
     /// JSON output without source content
     #[usage(long)]
     no_content: bool,
@@ -93,6 +97,7 @@ impl SearchOptions {
                 self.json,
                 self.files_only,
                 self.no_content,
+                self.nul,
             ),
             quiet: self.quiet,
             file_types: self.file_types.as_deref(),

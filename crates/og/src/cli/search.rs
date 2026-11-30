@@ -65,7 +65,7 @@ pub fn run(query: &str, path: Option<&Path>, params: &SearchParams<'_>) -> Resul
         params.highlight.then_some(query),
     )?;
 
-    if !params.quiet && !matches!(params.format, OutputFormat::Json | OutputFormat::FilesOnly) {
+    if !params.quiet && params.format.is_human() {
         let word = if count == 1 { "result" } else { "results" };
         eprintln!("{count} {word} ({:.2}s)", search_time.as_secs_f64());
     }
@@ -118,7 +118,7 @@ pub fn run_similar(
         highlight,
     )?;
 
-    if !params.quiet && !matches!(params.format, OutputFormat::Json | OutputFormat::FilesOnly) {
+    if !params.quiet && params.format.is_human() {
         let word = if count == 1 { "result" } else { "results" };
         eprintln!("{count} similar {word} ({:.2}s)", search_time.as_secs_f64());
     }

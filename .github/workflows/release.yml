@@ -13,7 +13,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -86,7 +86,14 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Verify workspace packages
-        run: cargo package --workspace --locked
+        run: |
+          # Cargo unpacks workspace dependencies into a local registry keyed
+          # by its path. Don't reuse a registry from a different build of the
+          # same unreleased version.
+          CARGO_TARGET_DIR=$(mktemp -d "$RUNNER_TEMP/og-package.XXXXXXXX")
+          export CARGO_TARGET_DIR
+          trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
+          cargo package --workspace --locked
 
   # ============================================================================
   # STAGE 2: Build binaries (parallel)
@@ -122,6 +129,7 @@ jobs:
           cp target/${{ matrix.target }}/release/og LICENSE dist/
 
       - name: Smoke test the release binary
+        shell: bash
         run: |
           fixture=$(mktemp -d)
           trap 'rm -rf "$fixture"' EXIT
@@ -151,6 +159,8 @@ jobs:
 
   create-release:
     name: Create GitHub Release
+    permissions:
+      contents: write
     needs: [verify, build-binaries]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
@@ -301,10 +311,14 @@ jobs:
 
           def replace(pattern, replacement):
               global content
-              content, count = re.subn(pattern, replacement, content)
+              content, count = re.subn(pattern, replacement, content, flags=re.MULTILINE)
               if count != 1:
                   raise SystemExit(f"expected one match for {pattern!r}, found {count}")
 
+          replace(
+              r'^  desc "[^"\n]+"',
+              '  desc "Local semantic code search — keywords and static embeddings"',
+          )
           replace(
               r'https://github\.com/nijaru/omengrep/releases/download/v[^/]+/'
               r'og-aarch64-apple-darwin\.tar\.gz',
@@ -341,6 +355,8 @@ jobs:
 
   finalize:
     name: Finalize Release
+    permissions:
+      contents: write
     needs: [verify, create-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest

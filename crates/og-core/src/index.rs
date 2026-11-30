@@ -43,6 +43,7 @@ pub struct Index {
 
 impl Index {
     pub fn open(index_root: &Path) -> Result<Self> {
+        validate_index_root_encoding(index_root)?;
         let og_dir = index_root.join(INDEX_DIR);
         let pointer = og_dir.join("CURRENT");
         let open_current = |current: &str| {
@@ -133,6 +134,11 @@ impl Index {
     pub fn needs_update(&self, index_root: &Path) -> Result<bool> {
         source_plan(index_root, Some(self))?.is_stale()
     }
+}
+
+fn validate_index_root_encoding(root: &Path) -> Result<()> {
+    anyhow::ensure!(root.to_str().is_some(), "index root path must be UTF-8");
+    Ok(())
 }
 
 fn valid_generation_name(name: &str) -> bool {
@@ -262,6 +268,7 @@ pub fn build_root(path: &Path) -> Result<PathBuf> {
         "index root must be a directory: {}",
         root.display()
     );
+    validate_index_root_encoding(&root)?;
     Ok(root)
 }
 
@@ -312,6 +319,7 @@ fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
 /// or loading the model. An empty directory needs neither an index nor a
 /// model.
 pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result<Option<Index>> {
+    validate_index_root_encoding(root)?;
     anyhow::ensure!(
         root.is_dir(),
         "No index found for {}; search a directory or run 'og build <directory>'",

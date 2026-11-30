@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,24 @@ pub(crate) fn color_enabled() -> bool {
 
 pub(crate) fn output_style(enabled: bool) -> impl Fn(Style) -> Style {
     move |style| if enabled { style } else { Style::new() }
+}
+
+/// Escape embedded controls in display text without rewriting the bytes
+/// returned in JSON or NUL-delimited paths. Source indentation may use tabs.
+pub(crate) fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
+    let escape = |ch: char| ch.is_control() && !(preserve_tab && ch == '\t');
+    if !value.chars().any(escape) {
+        return Cow::Borrowed(value);
+    }
+    let mut safe = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if escape(ch) {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    Cow::Owned(safe)
 }
 
 /// Prefer short paths under the calling directory; otherwise print an
@@ -75,12 +94,20 @@ pub fn print_results(
     for result in &mut results {
         result.file = display_path(&result.file).to_string_lossy().into_owned();
     }
-    if matches!(format, OutputFormat::FilesOnly) {
+    if let OutputFormat::FilesOnly { nul } = format {
         let mut out = io::stdout().lock();
         let mut seen = HashSet::new();
+        let human = out.is_terminal() && !nul;
+        let separator = if nul { b"\0" } else { b"\n" };
         for r in &results {
             if seen.insert(&r.file) {
-                writeln!(out, "{}", r.file)?;
+                let file = if human {
+                    printable(&r.file, false)
+                } else {
+                    Cow::Borrowed(r.file.as_str())
+                };
+                out.write_all(file.as_bytes())?;
+                out.write_all(separator)?;
             }
         }
     } else {
@@ -126,10 +153,10 @@ fn print_default(
         write!(
             out,
             "{}:{} {} {}",
-            path_style.style(&r.file),
+            path_style.style(printable(&r.file, false)),
             line_style.style(r.line + start),
-            dim.style(&r.block_type),
-            bold.style(&r.name)
+            dim.style(printable(&r.block_type, false)),
+            bold.style(printable(&r.name, false))
         )?;
         if show_score {
             write!(out, " (score: {:.3})", r.score)?;
@@ -137,8 +164,9 @@ fn print_default(
         writeln!(out)?;
         if let Some(content) = preview {
             for line in content.lines().skip(start).take(context_lines) {
+                let line = printable(line, true);
                 if let Some(terms) = &highlight_terms {
-                    writeln!(out, "  {}", highlight_line(line, terms))?;
+                    writeln!(out, "  {}", highlight_line(&line, terms))?;
                 } else {
                     writeln!(out, "  {}", dim.style(line))?;
                 }

@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use owo_colors::Style;
 
 use crate::index::{self, Index};
-use crate::output::{color_enabled, display_paths, output_style};
+use crate::output::{color_enabled, display_paths, output_style, printable};
 use crate::scope_sql::PathScope;
 
 pub use outline::{OutlineFile, build_outline, outline_json, print_default as print_outline};
@@ -260,7 +260,7 @@ pub fn print_context(root: &Path, files: &[RankedFile]) -> io::Result<()> {
         writeln!(
             out,
             "{} {}",
-            bold.style(path(&file.file).display()),
+            bold.style(printable(&path(&file.file).to_string_lossy(), false)),
             dim.style(format_args!(
                 "score:{:.1} refs:{} files:{}",
                 file.score, file.inbound_refs, file.inbound_files
@@ -271,13 +271,13 @@ pub fn print_context(root: &Path, files: &[RankedFile]) -> io::Result<()> {
                 out,
                 "  {:>5}  {:<12}  {} {}",
                 symbol.line,
-                dim.style(&symbol.block_type),
-                symbol.name,
+                dim.style(printable(&symbol.block_type, false)),
+                printable(&symbol.name, false),
                 dim.style(format_args!("score:{:.1}", symbol.score))
             )?;
             if let Some(skeleton) = &symbol.skeleton {
                 for line in skeleton.lines().filter(|line| !line.trim().is_empty()) {
-                    writeln!(out, "         {}", dim.style(line))?;
+                    writeln!(out, "         {}", dim.style(printable(line, true)))?;
                 }
             }
         }

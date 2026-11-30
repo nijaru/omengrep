@@ -42,6 +42,7 @@ og --json "auth" .             # JSON output
 og --no-content "auth" .       # JSON output without source content
 og --highlight "auth" .        # Highlight query-related tokens in previews
 og -l "config" .               # List matching files only
+og -l -0 "config" .            # NUL-delimited paths for scripts
 og -t py,js "api" .            # Filter by file type
 og --exclude "tests/*" "fn" .  # Exclude patterns
 og --code-only "handler" .     # Skip docs (md, txt, rst)
@@ -57,7 +58,7 @@ A query uses the nearest enclosing index if there is one. Otherwise, it indexes 
 
 Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
-Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews link to the line they start on; JSON keeps the full block and its original range. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
+Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews link to the line they start on; JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
 
 Search, similarity, outline, and context exit with 0 for results, 1 for no results (`[]` in JSON mode), or 2 for an error.
 
@@ -118,7 +119,7 @@ You can delete current and legacy index data with `og clean`; rebuild when you w
 
 **Tree-sitter languages:** Bash, C, C++, C#, CSS, Elixir, Go, HCL, HTML, Java, JavaScript, JSON, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TOML, TypeScript, YAML, Zig
 
-**Text**: Markdown is split at headings where possible. Other eligible UTF-8 text uses bounded passages when no code structure is available. Ignore rules, binary detection, and file-size limits still apply.
+**Text**: Markdown is split at headings where possible. Other eligible UTF-8 text uses bounded passages when no code structure is available. The index skips non-UTF-8 paths and files, binary files, and files larger than 1 MB. Ignore rules still apply.
 
 ## License
 

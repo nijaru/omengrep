@@ -108,13 +108,13 @@ pub enum OutputFormat {
     /// NoContent: JSON without content field.
     NoContent,
     /// Files only: unique file paths.
-    FilesOnly,
+    FilesOnly { nul: bool },
 }
 
 impl OutputFormat {
-    pub fn from_flags(json: bool, files_only: bool, no_content: bool) -> Self {
+    pub fn from_flags(json: bool, files_only: bool, no_content: bool, nul: bool) -> Self {
         if files_only {
-            Self::FilesOnly
+            Self::FilesOnly { nul }
         } else if no_content {
             Self::NoContent
         } else if json {
@@ -122,6 +122,10 @@ impl OutputFormat {
         } else {
             Self::Default
         }
+    }
+
+    pub fn is_human(self) -> bool {
+        self == Self::Default
     }
 }
 
