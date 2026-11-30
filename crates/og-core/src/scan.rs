@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -9,6 +10,11 @@ use rayon::prelude::*;
 
 /// Maximum file size to index (1MB).
 const MAX_FILE_SIZE: u64 = 1_000_000;
+
+// Keep small and first-search walks serial. For larger existing indexes,
+// amortize the walker and merge locks over each batch of metadata probes.
+const PARALLEL_MIN_TRACKED: usize = 4096;
+const METADATA_BATCH: usize = 128;
 
 /// Binary file extensions to skip.
 const BINARY_EXTENSIONS: &[&str] = &[
@@ -143,32 +149,28 @@ fn should_skip(path: &Path) -> bool {
         None => return true,
     };
 
-    // Hidden files and specific exclusion patterns
     if name.starts_with('.') || name.ends_with("-lock.json") {
-        // Double check for common env patterns that might not be hidden on all OSes
-        if name.starts_with(".env") {
-            return true;
-        }
         return true;
     }
 
-    // Sensitive patterns (case-insensitive)
-    let name_lower = name.to_lowercase();
-    for pattern in SENSITIVE_PATTERNS {
-        if name_lower == pattern.to_lowercase() || name_lower.ends_with(&pattern.to_lowercase()) {
-            return true;
-        }
-    }
-
-    // Binary extensions (case-insensitive)
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext_lower = format!(".{}", ext.to_lowercase());
-        if BINARY_EXTENSIONS.contains(&ext_lower.as_str()) {
-            return true;
-        }
-    }
-
-    false
+    // Both lists contain lowercase suffixes. Fold the filename once, and
+    // don't allocate for the common ASCII lowercase case.
+    let folded;
+    let name = if name
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_uppercase())
+    {
+        folded = name.to_lowercase();
+        &folded
+    } else {
+        name
+    };
+    SENSITIVE_PATTERNS
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+        || name
+            .rfind('.')
+            .is_some_and(|dot| BINARY_EXTENSIONS.contains(&&name[dot..]))
 }
 
 struct Candidate {
@@ -281,38 +283,19 @@ pub(crate) fn plan(
     let mut unchanged = 0;
     let mut candidates = Vec::new();
     let mut bytes = 0;
-    let walker = WalkBuilder::new(root)
+    let mut walker = WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .follow_links(false)
         .build();
-    for (visited, entry) in walker.enumerate() {
+    let parallel = budget.is_none()
+        && previous.len() >= PARALLEL_MIN_TRACKED
+        && rayon::current_num_threads() > 1;
+    let mut record = |(path, fingerprint): (PathBuf, Fingerprint)| -> Result<()> {
         if let Some(budget) = budget {
-            anyhow::ensure!(
-                visited < budget.entries,
-                "more than {} directory entries",
-                budget.entries
-            );
-        }
-        let entry = entry.with_context(|| format!("scanning {}", root.display()))?;
-        let path = entry.path();
-        if entry.file_type().is_none_or(|ft| !ft.is_file()) || should_skip(path) {
-            continue;
-        }
-        let meta = match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(e).with_context(|| format!("reading metadata for {}", path.display()));
-            }
-        };
-        if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
-            continue;
-        }
-        if let Some(budget) = budget {
-            bytes += meta.len();
+            bytes += fingerprint.size as u64;
             anyhow::ensure!(
                 bytes <= budget.bytes,
                 "more than {} MiB of source files",
@@ -321,20 +304,50 @@ pub(crate) fn plan(
         }
         let relative = path.strip_prefix(root)?.to_string_lossy();
         let prior = previous.remove(relative.as_ref());
-        let fingerprint = Fingerprint {
-            size: meta.len() as i64,
-            mtime: metadata_mtime(&meta),
-            ctime: metadata_ctime(&meta),
-        };
         if prior == Some(fingerprint) {
             unchanged += 1;
         } else {
             candidates.push(Candidate {
-                path: path.to_path_buf(),
                 relative: relative.into_owned(),
+                path,
                 fingerprint,
                 tracked: prior.is_some(),
             });
+        }
+        Ok(())
+    };
+    if parallel {
+        // One ignore-aware walker owns traversal and ignore rules. Only the
+        // metadata probes run in parallel; each worker merges one batch before
+        // taking another, so unchanged paths don't accumulate across the walk.
+        let batches = std::iter::from_fn(|| {
+            let batch: Vec<_> = walker.by_ref().take(METADATA_BATCH).collect();
+            (!batch.is_empty()).then_some(batch)
+        });
+        let record = Mutex::new(record);
+        batches.par_bridge().try_for_each(|batch| {
+            let scanned: Vec<_> = batch
+                .into_iter()
+                .filter_map(|entry| probe(root, entry).transpose())
+                .collect::<Result<_>>()?;
+            let mut record = record.lock().expect("scan merge mutex poisoned");
+            for item in scanned {
+                record(item)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+    } else {
+        for (visited, entry) in walker.enumerate() {
+            if let Some(budget) = budget {
+                anyhow::ensure!(
+                    visited < budget.entries,
+                    "more than {} directory entries",
+                    budget.entries
+                );
+            }
+            if let Some(item) = probe(root, entry)? {
+                record(item)?;
+            }
         }
     }
     Ok(Plan {
@@ -343,6 +356,35 @@ pub(crate) fn plan(
         unchanged,
         bounded: budget.is_some(),
     })
+}
+
+fn probe(
+    root: &Path,
+    entry: Result<ignore::DirEntry, ignore::Error>,
+) -> Result<Option<(PathBuf, Fingerprint)>> {
+    let entry = entry.with_context(|| format!("scanning {}", root.display()))?;
+    let path = entry.path();
+    if entry.file_type().is_none_or(|ft| !ft.is_file()) || should_skip(path) {
+        return Ok(None);
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading metadata for {}", path.display()));
+        }
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
+        return Ok(None);
+    }
+    Ok(Some((
+        entry.into_path(),
+        Fingerprint {
+            size: meta.len() as i64,
+            mtime: metadata_mtime(&meta),
+            ctime: metadata_ctime(&meta),
+        },
+    )))
 }
 
 fn metadata_mtime(meta: &std::fs::Metadata) -> i64 {
@@ -418,7 +460,32 @@ pub(crate) fn count_ignore_files(root: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use crate::scan::{Budget, plan};
+    use std::path::Path;
+
+    use crate::scan::{Budget, METADATA_BATCH, PARALLEL_MIN_TRACKED, plan, should_skip};
+
+    #[test]
+    fn filename_rules_keep_case_insensitive_suffixes() {
+        for name in [
+            ".env",
+            "package-lock.json",
+            "archive.TAR.GZ",
+            "CI.TOKEN",
+            "project-CLIENT_SECRET.JSON",
+            "résumé.PDF",
+        ] {
+            assert!(should_skip(Path::new(name)), "{name}");
+        }
+        for name in [
+            "buildconfig",
+            "LIB.RS",
+            "config.toml.example",
+            "archive.TAR.GZ.md",
+            "日本語.rs",
+        ] {
+            assert!(!should_skip(Path::new(name)), "{name}");
+        }
+    }
 
     #[test]
     fn ordinary_config_files_are_indexable() {
@@ -433,6 +500,51 @@ mod tests {
             .unwrap();
         assert_eq!(changes.changed.len(), 1);
         assert_eq!(changes.changed[0].path, "buildconfig");
+    }
+
+    #[test]
+    fn parallel_metadata_merges_changes_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let count = 3 * METADATA_BATCH;
+        for i in 0..count {
+            std::fs::write(root.join(format!("src-{i}.rs")), "fn baseline() {}\n").unwrap();
+        }
+        let initial = plan(root, Default::default(), None)
+            .unwrap()
+            .load()
+            .unwrap();
+        let fingerprint = initial.changed[0].fingerprint;
+        let mut previous: std::collections::HashMap<_, _> = initial
+            .changed
+            .into_iter()
+            .map(|file| (file.path, file.fingerprint))
+            .collect();
+        // Fill the prior generation to the existing-index threshold with
+        // files in a directory that has since been removed.
+        for i in count..PARALLEL_MIN_TRACKED {
+            previous.insert(format!("deleted-{i}.rs"), fingerprint);
+        }
+        std::fs::write(root.join("src-0.rs"), "fn updated() {}\n").unwrap();
+        std::fs::remove_file(root.join("src-1.rs")).unwrap();
+        std::fs::write(root.join(".ignore"), "src-2.rs\nignored.rs\n").unwrap();
+        std::fs::write(root.join("ignored.rs"), "fn ignored() {}\n").unwrap();
+        std::fs::write(root.join("new.rs"), "fn added() {}\n").unwrap();
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut changes = pool.install(|| plan(root, previous, None).unwrap().load().unwrap());
+        assert_eq!(changes.unchanged, count - 3);
+        assert_eq!(changes.removed.len(), PARALLEL_MIN_TRACKED - count + 2);
+        assert!(changes.removed.iter().any(|path| path == "src-1.rs"));
+        assert!(changes.removed.iter().any(|path| path == "src-2.rs"));
+        changes.changed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(changes.changed.len(), 2);
+        assert_eq!(changes.changed[0].path, "new.rs");
+        assert_eq!(changes.changed[1].path, "src-0.rs");
+        assert_eq!(changes.changed[1].source, "fn updated() {}\n");
     }
 
     #[test]
