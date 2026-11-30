@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use owo_colors::Style;
 use serde::Serialize;
 
+use crate::types::{OutputFormat, SearchResult};
+
 /// JSON consumers can resolve each index-relative `file` against `root`.
 pub fn print_located_json<T: Serialize>(root: &Path, results: &[T]) -> anyhow::Result<()> {
     #[derive(Serialize)]
@@ -68,8 +70,6 @@ pub(crate) fn display_paths(root: &Path) -> impl Fn(&str) -> PathBuf + '_ {
         }
     }
 }
-
-use crate::types::{OutputFormat, SearchResult};
 
 /// Print search results in the specified format.
 pub fn print_results(

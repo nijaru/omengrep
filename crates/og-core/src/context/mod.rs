@@ -1,124 +1,70 @@
-//! Outline + ranked context over the SQLite catalog. Ported from og
-//! v0.0.3 cli/outline.rs + cli/context.rs: same scope filtering, ordering,
-//! ranking math, and JSON shapes. Block rows come from catalog SQL instead
-//! of omendb metadata lookups.
-//!
-//! Packing (new in the Rust rewrite, per the design doc's "token-budgeted
-//! packing"): after the legacy count truncation (num_files /
-//! symbols_per_file), a token budget (`--max-tokens`, ~4 chars/token)
-//! drops lowest-priority items first. The first file's first symbol is
-//! always kept, so packed output is never empty when blocks exist.
+//! Outlines preserve source order. Context ranks symbols by definition
+//! type and cross-file mentions, then packs them into an approximate
+//! token budget. The first symbol may exceed the budget to avoid an
+//! empty summary of a non-empty scope.
 
-pub mod outline;
-pub mod rank;
+mod outline;
+mod rank;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use owo_colors::Style;
+use rusqlite::Connection;
 
-use crate::index::{self, Index};
+use crate::index;
 use crate::output::{color_enabled, display_paths, output_style, printable};
-use crate::scope_sql::PathScope;
+use crate::scope::Scope;
 
-pub use outline::{OutlineFile, build_outline, outline_json, print_default as print_outline};
-pub use rank::{IndexedBlock, RankedFile, rank_context};
-
-/// One catalog block row (0-indexed lines, as stored).
-pub struct BlockRow {
-    pub file: String,
-    pub name: String,
-    pub block_type: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub content: String,
-    pub skeleton: String,
-}
+use self::outline::build_outline;
+pub use self::outline::{OutlineFile, print_default as print_outline};
+pub use self::rank::RankedFile;
+use self::rank::{IndexedBlock, rank_context};
 
 /// Approximate tokens for packing: ~4 chars/token (char-based, CJK-safe).
-pub fn estimate_tokens(text: &str) -> usize {
+fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-/// Remaining token budget. `take` always succeeds until anything has been
-/// emitted, guaranteeing non-empty output when input is non-empty.
-pub struct TokenBudget {
-    remaining: i64,
+#[derive(Clone, Copy)]
+struct TokenBudget {
+    remaining: usize,
 }
 
 impl TokenBudget {
-    pub fn new(max_tokens: usize) -> Self {
-        Self {
-            remaining: max_tokens as i64,
-        }
+    fn new(remaining: usize) -> Self {
+        Self { remaining }
     }
 
-    /// Charge `cost` tokens. Returns false when the item must be skipped
-    /// (budget exhausted and output already committed).
-    pub fn take(&mut self, cost: usize, committed: bool) -> bool {
-        if !committed {
-            self.remaining -= cost as i64;
-            return true;
+    /// Charge tokens if the item fits, or exhaust the budget if it is required.
+    fn take(&mut self, cost: usize, required: bool) -> bool {
+        if !required && cost > self.remaining {
+            return false;
         }
-        if self.remaining >= cost as i64 {
-            self.remaining -= cost as i64;
-            true
-        } else {
-            false
-        }
+        self.remaining = self.remaining.saturating_sub(cost);
+        true
     }
 }
 
-/// Nearest published index and the requested path's scope within it.
-pub struct ScopedIndex {
-    pub index_root: PathBuf,
-    pub scope: Option<String>,
-    pub index: Index,
-}
-
-pub fn open_scoped(path: &Path, quiet: bool) -> Result<ScopedIndex> {
+fn in_scope<T>(
+    path: &Path,
+    quiet: bool,
+    query: impl FnOnce(&Connection, &Scope<'_>) -> Result<T>,
+) -> Result<(PathBuf, T)> {
     let start = path
         .canonicalize()
         .with_context(|| format!("opening outline/context path {}", path.display()))?;
-    let (index_root, found) = index::find_index_root(&start);
-    anyhow::ensure!(
-        found,
-        "No index found. Search a directory first or run 'og build <directory>'."
-    );
-    let index = index::open_fresh(&index_root, quiet)?;
-
-    let scope = start
-        .strip_prefix(&index_root)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty());
-    Ok(ScopedIndex {
-        index_root,
-        scope,
-        index,
-    })
-}
-
-/// Legacy scope rule: exact file match or `<prefix>/` directory prefix.
-pub fn scope_matches(file: &str, scope: Option<&str>) -> bool {
-    match scope {
-        Some(prefix) => file == prefix || Path::new(file).starts_with(prefix),
-        None => true,
-    }
-}
-
-/// SQL scope implementing [`scope_matches`].
-fn context_scope(scope: Option<&str>) -> PathScope<'_> {
-    scope.map_or(PathScope::All, |prefix| PathScope::Tree {
-        prefix,
-        separator: std::path::MAIN_SEPARATOR as u8,
-    })
+    let root = index::find_index_root(&start)?
+        .context("No index found. Search a directory first or run 'og build <directory>'.")?;
+    let scope = Scope::within(root, &start)?;
+    let snapshot = index::open_fresh(root, quiet)?;
+    Ok((root.to_path_buf(), query(snapshot.catalog(), &scope)?))
 }
 
 /// Indexed file paths in scope, sorted (includes files with zero blocks).
-pub fn files_in_scope(conn: &rusqlite::Connection, scope: Option<&str>) -> Result<Vec<String>> {
-    let (sql, args) = context_scope(scope).select("path", "files", "path", "");
+fn files_in_scope(conn: &Connection, scope: &Scope<'_>) -> Result<Vec<String>> {
+    let (sql, args) = scope.select("path", "files", "path", "");
     let mut stmt = conn.prepare(&format!("{sql} ORDER BY path"))?;
     let refs = stmt
         .query_map(rusqlite::params_from_iter(args), |row| row.get(0))?
@@ -128,17 +74,17 @@ pub fn files_in_scope(conn: &rusqlite::Connection, scope: Option<&str>) -> Resul
 
 /// Catalog blocks in scope, ordered by file then start line.
 /// `include_docs` keeps prose blocks (outline); context ranking skips them.
-pub fn load_block_rows(
-    conn: &rusqlite::Connection,
-    scope: Option<&str>,
+fn load_blocks(
+    conn: &Connection,
+    scope: &Scope<'_>,
     include_docs: bool,
-) -> Result<Vec<BlockRow>> {
+) -> Result<Vec<IndexedBlock>> {
     let doc_filter = if include_docs {
         ""
     } else {
         " AND block_type NOT IN ('text', 'section')"
     };
-    let (sql, args) = context_scope(scope).select(
+    let (sql, args) = scope.select(
         "file, name, block_type, start_line, end_line, content, skeleton",
         "blocks",
         "file",
@@ -146,7 +92,7 @@ pub fn load_block_rows(
     );
     let mut stmt = conn.prepare(&format!("{sql} ORDER BY file, start_line"))?;
     let map_row = |row: &rusqlite::Row<'_>| {
-        Ok(BlockRow {
+        Ok(IndexedBlock {
             file: row.get(0)?,
             name: row.get(1)?,
             block_type: row.get(2)?,
@@ -169,13 +115,11 @@ pub fn run_outline(
     max_tokens: usize,
     quiet: bool,
 ) -> Result<(PathBuf, Vec<OutlineFile>)> {
-    let scoped = open_scoped(path, quiet)?;
-    let files = files_in_scope(&scoped.index.conn, scoped.scope.as_deref())?;
-    let rows = load_block_rows(&scoped.index.conn, scoped.scope.as_deref(), true)?;
-    Ok((
-        scoped.index_root,
-        build_outline(&files, &rows, include_skeleton, max_tokens),
-    ))
+    in_scope(path, quiet, |conn, scope| {
+        let files = files_in_scope(conn, scope)?;
+        let rows = load_blocks(conn, scope, true)?;
+        Ok(build_outline(&files, &rows, include_skeleton, max_tokens))
+    })
 }
 
 /// Ranked files + symbols for compact code context.
@@ -187,25 +131,11 @@ pub fn run_context(
     max_tokens: usize,
     quiet: bool,
 ) -> Result<(PathBuf, Vec<RankedFile>)> {
-    let scoped = open_scoped(path, quiet)?;
-    let rows = load_block_rows(&scoped.index.conn, scoped.scope.as_deref(), false)?;
-    let blocks: Vec<IndexedBlock> = rows
-        .into_iter()
-        .map(|r| IndexedBlock {
-            file: r.file,
-            name: r.name,
-            block_type: r.block_type,
-            start_line: r.start_line,
-            end_line: r.end_line,
-            content: r.content,
-            skeleton: r.skeleton,
-        })
-        .collect();
-    let ranked = rank_context(&blocks, num_files, symbols_per_file, include_skeleton);
-    Ok((
-        scoped.index_root,
-        pack_context(ranked, include_skeleton, max_tokens),
-    ))
+    in_scope(path, quiet, |conn, scope| {
+        let blocks = load_blocks(conn, scope, false)?;
+        let ranked = rank_context(&blocks, num_files, symbols_per_file, include_skeleton);
+        Ok(pack_context(ranked, include_skeleton, max_tokens))
+    })
 }
 
 /// Token-budget packing over ranked files: rank order, include-if-fits,
@@ -219,10 +149,11 @@ fn pack_context(
     let mut budget = TokenBudget::new(max_tokens);
     let mut out: Vec<RankedFile> = Vec::with_capacity(ranked.len());
     for mut file in ranked {
-        // Header first: a file that doesn't fit is skipped whole (except
-        // the first file, which is guaranteed). Symbol costs follow.
+        // Don't commit the header's cost unless a symbol is emitted.
+        let first_file = out.is_empty();
+        let mut file_budget = budget;
         let header_cost = estimate_tokens(&file.file) + 2;
-        if !budget.take(header_cost, !out.is_empty()) {
+        if !file_budget.take(header_cost, first_file) {
             continue;
         }
         let mut kept: Vec<rank::RankedSymbol> = Vec::with_capacity(file.symbols.len());
@@ -231,7 +162,7 @@ fn pack_context(
             if include_skeleton {
                 cost += symbol.skeleton.as_deref().map(estimate_tokens).unwrap_or(0);
             }
-            if !budget.take(cost, !out.is_empty() || !kept.is_empty()) {
+            if !file_budget.take(cost, first_file && kept.is_empty()) {
                 continue;
             }
             kept.push(symbol);
@@ -239,15 +170,11 @@ fn pack_context(
         if kept.is_empty() {
             continue;
         }
+        budget = file_budget;
         file.symbols = kept;
         out.push(file);
     }
     out
-}
-
-/// Legacy JSON shape: bare array of ranked files.
-pub fn context_json(ranked: &[RankedFile]) -> serde_json::Value {
-    serde_json::to_value(ranked).unwrap_or(serde_json::Value::Null)
 }
 
 pub fn print_context(root: &Path, files: &[RankedFile]) -> io::Result<()> {
@@ -284,4 +211,42 @@ pub fn print_context(root: &Path, files: &[RankedFile]) -> io::Result<()> {
         writeln!(out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::context::pack_context;
+    use crate::context::rank::{RankedFile, RankedSymbol};
+
+    #[test]
+    fn budget_does_not_charge_for_omitted_files() {
+        let entry = |file: &str, name: &str| RankedFile {
+            file: file.into(),
+            score: 0.0,
+            definition_score: 0.0,
+            inbound_refs: 0,
+            inbound_files: 0,
+            symbols: vec![RankedSymbol {
+                name: name.into(),
+                block_type: "fn".into(),
+                line: 1,
+                end_line: 1,
+                score: 0.0,
+                inbound_refs: 0,
+                inbound_files: 0,
+                skeleton: None,
+            }],
+        };
+        let ranked = || {
+            vec![
+                entry("a.rs", "start"),
+                entry("skippable.rs", "expensive_symbol"),
+                entry("c.rs", "x"),
+            ]
+        };
+        let packed = pack_context(ranked(), false, 15);
+        let files: Vec<_> = packed.iter().map(|file| file.file.as_str()).collect();
+        assert_eq!(files, ["a.rs", "c.rs"]);
+        assert_eq!(pack_context(ranked(), false, usize::MAX).len(), 3);
+    }
 }

@@ -1,11 +1,11 @@
-//! og build command: full-rebuild generation build + atomic publish.
+//! Build or update a catalog, optionally with semantic vectors.
 
 use std::path::Path;
 
 use anyhow::Result;
 
 use og_core::index;
-use og_core::model::Embedder;
+use og_core::model::DeterministicEmbedder;
 
 pub fn run(
     path: &Path,
@@ -21,14 +21,10 @@ pub fn run(
     };
     if lexical {
         index::build_lexical(path, quiet, mode)?;
-        return Ok(());
-    }
-    let root = index::build_root(path)?;
-    let embedder: Box<dyn Embedder> = if deterministic {
-        Box::new(og_core::model::DeterministicEmbedder::default())
+    } else if deterministic {
+        index::build_with(path, &DeterministicEmbedder::default(), quiet, mode)?;
     } else {
-        og_core::model::default_embedder()?
-    };
-    index::build_with(&root, embedder.as_ref(), quiet, mode)?;
+        index::build_default(path, quiet, mode)?;
+    }
     Ok(())
 }

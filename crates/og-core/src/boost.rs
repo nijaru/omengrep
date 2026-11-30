@@ -14,11 +14,8 @@ use crate::types::SearchResult;
 /// - File path relevance: 1.15x (code queries only)
 /// - Max total boost capped at 4x
 ///
-/// IMPORTANT: omendb MaxSim scores are negative (less negative = more similar, like cosine
-/// distance). Applying boost via multiplication makes negative scores worse. Instead we divide:
-/// score /= boost for negative scores, score *= boost for positive. This correctly moves scores
-/// toward zero (more similar) when boosting.
-pub fn boost_results(results: &mut [SearchResult], query: &str) {
+/// Boosts reorder the fused shortlist, not its membership.
+pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
     if results.is_empty() || query.is_empty() {
         return;
     }
@@ -110,13 +107,7 @@ pub fn boost_results(results: &mut [SearchResult], query: &str) {
         // Cap at 4x
         boost = boost.min(4.0);
 
-        // Apply boost: divide negative scores (moves toward zero = more similar),
-        // multiply positive scores. Multiplying negative scores by >1 makes them worse.
-        if r.score < 0.0 {
-            r.score /= boost as f32;
-        } else {
-            r.score *= boost as f32;
-        }
+        r.score *= boost as f32;
     }
 
     results.sort_by(|a, b| {

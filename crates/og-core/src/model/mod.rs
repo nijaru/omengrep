@@ -1,5 +1,5 @@
-//! Embedder boundary. All model identity flows through the manifest:
-//! a catalog built with a different model id is rejected (force rebuild).
+//! Embedding models with stable IDs. A generation pins the ID and shape
+//! so a query doesn't mix vectors from different model weights.
 
 pub mod potion;
 
@@ -25,7 +25,7 @@ pub trait Embedder: Send + Sync {
 /// Construct the embedder named by a manifest model_id. Identity pins the
 /// weights: a cached model whose hash differs from the manifest errors
 /// (rebuild required), never silently re-embeds into the old space.
-pub fn embedder_for(model_id: &str) -> Result<Box<dyn Embedder>> {
+pub(crate) fn embedder_for(model_id: &str) -> Result<Box<dyn Embedder>> {
     if model_id == DeterministicEmbedder::ID {
         return Ok(Box::new(DeterministicEmbedder::default()));
     }
@@ -42,19 +42,14 @@ pub fn embedder_for(model_id: &str) -> Result<Box<dyn Embedder>> {
     anyhow::bail!("unknown model id: {model_id}")
 }
 
-/// Default build embedder: potion (the quality default). No silent
-/// fallback — callers decide policy via `--deterministic` or `og model install`.
-pub fn default_embedder() -> Result<Box<dyn Embedder>> {
+/// Load the default static code model. Never substitute a test model
+/// if download or loading fails.
+pub(crate) fn default_embedder() -> Result<Box<dyn Embedder>> {
     Ok(Box::new(potion::PotionEmbedder::load_default()?))
 }
 
-/// Deterministic test embedder for the vertical slice (tk-4a8q).
-///
-/// Blake3-based counter-mode expansion: each text hashes to a 256-d
-/// unit vector. Same text in, same vector out — enough to exercise the
-/// vector channel, exact scan, and RRF fusion end-to-end without a model.
-/// It has no semantic signal; relevance comes from BM25 + boosts in the
-/// slice. Replaced by the static Model2Vec embedder in tk-7wp8.
+/// Hash-based test embedder. Same text in, same unit vector out, so
+/// tests exercise the vector channel offline. It has no semantic signal.
 pub struct DeterministicEmbedder {
     dims: usize,
 }

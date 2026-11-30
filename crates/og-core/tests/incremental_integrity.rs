@@ -1,4 +1,4 @@
-//! Incremental-build integrity (tk-0ql2 invariants).
+//! Incremental generation and vector row integrity.
 //!
 //! Regression: SQLite reuses a freed max rowid on re-insert, so vector rows
 //! MUST be written at the rowids SQLite actually assigned — never at
@@ -7,6 +7,7 @@
 //! vector lands at max+1 → misalignment → vector-channel hydration errors
 //! and silently wrong rankings.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use og_core::index::{self, Incremental, Index};
@@ -19,8 +20,38 @@ fn write(path: &Path, content: &str) {
 }
 
 fn build(root: &Path) {
-    let e = DeterministicEmbedder::default();
-    index::build_with(root, &e, true, Incremental::Auto).unwrap();
+    index::build(root, &DeterministicEmbedder::default(), true).unwrap();
+}
+
+fn open_catalog(snapshot: &Index) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        snapshot.generation_dir().join("catalog.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+}
+
+fn vector_row(snapshot: &Index, name: &str) -> Vec<u8> {
+    let rowid: i64 = open_catalog(snapshot)
+        .query_row("SELECT id FROM blocks WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut vector = vec![0; snapshot.manifest().dims * 2];
+    let mut file = std::fs::File::open(snapshot.generation_dir().join("vectors-000.bin")).unwrap();
+    file.seek(SeekFrom::Start(
+        u64::try_from(rowid - 1).unwrap() * vector.len() as u64,
+    ))
+    .unwrap();
+    file.read_exact(&mut vector).unwrap();
+    vector
+}
+
+fn expected_fp16(model: &dyn Embedder, source: &str) -> Vec<u8> {
+    model.embed(&[source]).unwrap()[0]
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+        .collect()
 }
 
 #[test]
@@ -53,22 +84,13 @@ fn incremental_updates_keep_vector_rows_aligned() {
         results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()
     );
 
-    // Vector channel specifically: every ranked block must exist.
-    let e = DeterministicEmbedder::default();
-    let q = e.embed(&["beta_v2"]).unwrap();
-    let hits = idx.vectors.top_k(&q[0], 10);
-    for (rowid, score) in &hits {
-        let exists: bool = idx
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM blocks WHERE id = ?1",
-                rusqlite::params![rowid],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n > 0)
-            .unwrap_or(false);
-        assert!(exists, "vector row {rowid} (score {score}) has no block");
-    }
+    assert_eq!(
+        vector_row(&idx, "beta_v2"),
+        expected_fp16(
+            &DeterministicEmbedder::default(),
+            "function beta_v2\nfn beta_v2() { println!(\"changed\"); }"
+        )
+    );
 
     // Similar-code (file#name path) works on the updated generation.
     let similar = retrieve::similar(
@@ -99,8 +121,8 @@ fn incremental_deletion_removes_blocks() {
     build(root);
 
     let idx = Index::open(root).unwrap();
-    let count: i64 = idx
-        .conn
+    let conn = open_catalog(&idx);
+    let count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM blocks WHERE file = 'src/a.rs'",
             [],
@@ -108,8 +130,7 @@ fn incremental_deletion_removes_blocks() {
         )
         .unwrap();
     assert_eq!(count, 0, "deleted file still has blocks");
-    let files: i64 = idx
-        .conn
+    let files: i64 = conn
         .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
         .unwrap();
     assert_eq!(files, 1);
@@ -137,9 +158,14 @@ fn generation_names_mix_model_identity() {
         "same content+model must republish same generation"
     );
 
-    // A deterministic-vs-potion identity difference can't be exercised
-    // without the model download; the guard is exercised via the manifest
-    // identity check in build_with (covered by unit tests + manual gates).
+    let model = CountingEmbedder {
+        id_override: Some("test-alternate-model"),
+        ..Default::default()
+    };
+    index::build(root, &model, true).unwrap();
+    assert_ne!(index_dir_generation(root), gen2);
+    assert_eq!(Index::open(root).unwrap().manifest().model_id, model.id());
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -168,14 +194,16 @@ struct CountingEmbedder {
     inner: DeterministicEmbedder,
     calls: std::sync::atomic::AtomicUsize,
     fail: bool,
+    id_override: Option<&'static str>,
+    dims_override: Option<usize>,
 }
 
 impl Embedder for CountingEmbedder {
     fn id(&self) -> &str {
-        self.inner.id()
+        self.id_override.unwrap_or_else(|| self.inner.id())
     }
     fn dims(&self) -> usize {
-        self.inner.dims()
+        self.dims_override.unwrap_or_else(|| self.inner.dims())
     }
     fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!self.fail, "test embedding failure");
@@ -216,16 +244,16 @@ fn freshness_tracks_text_binary_transitions() {
     build(root);
     std::fs::write(&file, b"binary\0data").unwrap();
     let original = Index::open(root).unwrap();
-    assert!(!original.needs_update(root).unwrap());
+    assert!(!original.needs_update().unwrap());
     assert_eq!(
         index::open_fresh(root, true).unwrap().generation_dir(),
         original.generation_dir()
     );
 
     write(&file, "resolvablepayload\n");
-    assert!(original.needs_update(root).unwrap());
+    assert!(original.needs_update().unwrap());
     let text = index::open_fresh(root, true).unwrap();
-    assert_eq!(text.manifest.files, 1);
+    assert_eq!(text.manifest().files, 1);
     assert_eq!(
         retrieve::search(&text, "resolvablepayload", 1, false)
             .unwrap()
@@ -234,15 +262,15 @@ fn freshness_tracks_text_binary_transitions() {
     );
 
     std::fs::write(&file, b"binary\0data").unwrap();
-    assert!(text.needs_update(root).unwrap());
+    assert!(text.needs_update().unwrap());
     let binary = index::open_fresh(root, true).unwrap();
-    assert_eq!(binary.manifest.files, 0);
+    assert_eq!(binary.manifest().files, 0);
     assert!(
         retrieve::search(&binary, "resolvablepayload", 1, false)
             .unwrap()
             .is_empty()
     );
-    assert!(!binary.needs_update(root).unwrap());
+    assert!(!binary.needs_update().unwrap());
 }
 
 #[cfg(unix)]
@@ -287,26 +315,17 @@ fn semantic_build_backfills_lexical_changes_without_reembedding_unchanged_blocks
     let mut model = CountingEmbedder::default();
     index::build_lexical(root, true, Incremental::Auto).unwrap();
     let lexical = Index::open(root).unwrap();
-    assert_eq!(lexical.manifest.pending_blocks, 2);
-    assert!(lexical.manifest.model_id.is_empty());
+    assert_eq!(lexical.manifest().pending_blocks, 2);
+    assert!(lexical.manifest().model_id.is_empty());
     index::build(root, &model, true).unwrap();
     let ready = Index::open(root).unwrap();
-    assert_eq!(ready.manifest.pending_blocks, 0);
-    assert!(!ready.vectors.is_empty());
+    assert_eq!(ready.manifest().pending_blocks, 0);
 
     write(&root.join("b.rs"), "fn beta_updated() {}\n");
     let partial = index::open_fresh(root, true).unwrap();
-    assert_eq!(partial.manifest.pending_blocks, 1);
-    assert_eq!(partial.manifest.model_id, ready.manifest.model_id);
-    // The unchanged vector remains in the partially updated generation.
-    let q = model
-        .inner
-        .embed(&["function alpha\nfn alpha() {}"])
-        .unwrap();
-    assert_eq!(
-        ready.vectors.top_k(&q[0], 1),
-        partial.vectors.top_k(&q[0], 1)
-    );
+    assert_eq!(partial.manifest().pending_blocks, 1);
+    assert_eq!(partial.manifest().model_id, ready.manifest().model_id);
+    assert_eq!(vector_row(&ready, "alpha"), vector_row(&partial, "alpha"));
     model.fail = true;
     assert!(index::build(root, &model, true).is_err());
     let current = Index::open(root).unwrap();
@@ -321,12 +340,45 @@ fn semantic_build_backfills_lexical_changes_without_reembedding_unchanged_blocks
     index::build(root, &model, true).unwrap();
     assert_eq!(*model.calls.get_mut(), 1);
     let final_index = Index::open(root).unwrap();
-    assert_eq!(final_index.manifest.pending_blocks, 0);
-    let q = model
-        .embed(&["function beta_updated\nfn beta_updated() {}"])
-        .unwrap();
-    let hits = final_index.vectors.top_k(&q[0], 1);
-    assert!(hits[0].1 > 0.99, "updated row must be embedded");
+    assert_eq!(final_index.manifest().pending_blocks, 0);
+    assert_eq!(
+        vector_row(&final_index, "beta_updated"),
+        expected_fp16(&model, "function beta_updated\nfn beta_updated() {}")
+    );
+}
+
+#[test]
+fn invalid_model_leaves_current_generation_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("source.rs"), "fn source() {}\n");
+    build(root);
+    let current = index_dir_generation(root);
+    let model = CountingEmbedder {
+        dims_override: Some(0),
+        ..Default::default()
+    };
+    assert!(index::build(root, &model, true).is_err());
+    assert_eq!(current, index_dir_generation(root));
+}
+
+#[test]
+fn mismatched_pending_vectors_are_rebuilt_in_a_new_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(&root.join("sample.rs"), "fn available() {}\n");
+    build(root);
+    let original = Index::open(root).unwrap();
+    let manifest = original.generation_dir().join("manifest.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    value["pending_blocks"] = 1.into();
+    std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(Index::open(root).is_err());
+    build(root);
+    let recovered = Index::open(root).unwrap();
+    assert_eq!(recovered.manifest().pending_blocks, 0);
+    assert_ne!(recovered.generation_dir(), original.generation_dir());
 }
 
 fn index_dir_generation(root: &Path) -> String {

@@ -11,15 +11,14 @@ pub fn run(path: &Path) -> Result<()> {
     let start = path
         .canonicalize()
         .with_context(|| format!("opening status path {}", path.display()))?;
-    let (root, found) = index::find_index_root(&start);
-    if !found {
+    let Some(root) = index::find_index_root(&start)? else {
         println!("No index found (looked up from {})", start.display());
         return Ok(());
-    }
+    };
 
     // Open the full index (catalog + sidecar, not just the manifest):
     // a corrupt catalog must be reported as corrupt, not as healthy.
-    let idx = match Index::open(&root) {
+    let idx = match Index::open(root) {
         Ok(i) => i,
         Err(e) => {
             println!("Index root:    {}", root.display());
@@ -28,11 +27,11 @@ pub fn run(path: &Path) -> Result<()> {
             std::process::exit(EXIT_ERROR);
         }
     };
-    let m = &idx.manifest;
+    let m = idx.manifest();
 
     // Staleness: the same check searches auto-applies. Status is where a
     // human inspects, so say whether the index is fresh.
-    let freshness = idx.needs_update(&root);
+    let freshness = idx.needs_update();
 
     let gen_dir = idx.generation_dir();
     let gen_name = gen_dir.file_name().unwrap_or_default().to_string_lossy();

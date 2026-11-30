@@ -1,10 +1,9 @@
 //! Retrieval: BM25 (FTS5 terms) + trigram + vector exact-scan channels,
-//! fused with RRF, then code-aware boosts (ported policy).
+//! fused with RRF, then code-aware boosts within the shortlist.
 //!
 //! Channel details:
-//! - bm25: `block_fts` MATCH over identifier-split terms. OR semantics
-//!   with bm25 ranking — the mem dogfood lesson (fix 08e9fe4): partial
-//!   term matches must rank, not AND-filter to zero.
+//! - bm25: `block_fts` OR-matches identifier-split terms so a partial
+//!   term match still contributes a keyword signal.
 //! - trigram: `block_trigram` MATCH for substring identifier hits.
 //! - vector: exact cosine scan joined by rank. Semantic queries require a
 //!   complete vector store in the pinned model's space.
@@ -16,21 +15,21 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::index::Index;
-use crate::scope_sql::PathScope;
-use crate::search::{Filters, Scope};
+use crate::scope::Scope;
+use crate::search::Filters;
 use crate::types::{BlockRef, SearchResult};
 
 /// RRF constant (standard 60 from TREC).
 const RRF_K: f32 = 60.0;
 
 /// Channel rankings: (block_id, raw score) in rank order.
-pub type Channel = Vec<(i64, f32)>;
+type Channel = Vec<(i64, f32)>;
 
 /// Fuse channel rankings with Reciprocal Rank Fusion.
 ///
 /// RRF is rank-based: raw scores only order within a channel; weights
 /// scale channel influence. Returns top-k (block_id, fused_score).
-pub fn rrf_fuse(channels: &[(f32, Channel)], k: usize) -> Vec<(i64, f32)> {
+fn rrf_fuse(channels: &[(f32, Channel)], k: usize) -> Vec<(i64, f32)> {
     let mut fused: HashMap<i64, f32> = HashMap::new();
     for (weight, ranking) in channels {
         for (rank_idx, (block_id, _)) in ranking.iter().enumerate() {
@@ -83,28 +82,28 @@ pub(crate) fn search_with_signal(
     k: usize,
     with_semantic: bool,
     filters: &Filters,
-    scope: &Scope,
+    scope: &Scope<'_>,
 ) -> Result<(Vec<SearchResult>, bool)> {
     if k == 0 || query.trim().is_empty() {
         return Ok((Vec::new(), false));
     }
+    let conn = index.catalog();
     let pool = fetch_k(k);
-    let eligible = Candidates::new(&index.conn, filters, scope, None)?;
+    let eligible = Candidates::new(conn, filters, scope, None)?;
     if eligible.is_empty() {
         return Ok((Vec::new(), false));
     }
-    let definitions = exact_definitions(&index.conn, query.trim(), k, &eligible)?;
+    let definitions = exact_definitions(conn, query.trim(), k, &eligible)?;
     if definitions.len() == k {
-        return Ok((hydrate(&index.conn, definitions)?, true));
+        return Ok((hydrate(conn, definitions)?, true));
     }
-    // Query preparation (ported): identifier split + synonym expansion.
     let split = crate::tokenize::split_identifiers(query);
     let expanded = crate::synonyms::expand_query(&split);
 
-    let bm25_hits = bm25_search(&index.conn, &expanded, pool, &eligible)?;
-    let trigram_hits = trigram_search(&index.conn, query, pool, &eligible)?;
+    let bm25_hits = bm25_search(conn, &expanded, pool, &eligible)?;
+    let trigram_hits = trigram_search(conn, query, pool, &eligible)?;
     let vector_hits = if with_semantic {
-        vector_search(index, query, pool, &eligible)?
+        index.rank_vectors(query, pool, |id| eligible.contains(id))?
     } else {
         Vec::new()
     };
@@ -120,12 +119,12 @@ pub(crate) fn search_with_signal(
         fused.retain(|(id, _)| !exact_ids.contains(id));
     }
 
-    let mut discovered = hydrate(&index.conn, fused)?;
+    let mut discovered = hydrate(conn, fused)?;
     crate::boost::boost_results(&mut discovered, query);
     if definitions.is_empty() {
         return Ok((discovered, lexical_matched));
     }
-    let mut results = hydrate(&index.conn, definitions)?;
+    let mut results = hydrate(conn, definitions)?;
     results.extend(discovered.into_iter().take(k - results.len()));
     Ok((results, lexical_matched))
 }
@@ -154,9 +153,10 @@ pub(crate) fn similar_filtered(
     k: usize,
     with_semantic: bool,
     filters: &Filters,
-    scope: &Scope,
+    scope: &Scope<'_>,
 ) -> Result<Vec<SearchResult>> {
-    let (block_id, ref_name, ref_content) = resolve_reference(&index.conn, file, reference)?
+    let conn = index.catalog();
+    let (block_id, ref_name, ref_content) = resolve_reference(conn, file, reference)?
         .with_context(|| match reference {
             BlockRef::Name(name) => format!("no indexed block named {name:?} in {file}"),
             BlockRef::Line(line) => format!("no indexed block at {file}:{line}"),
@@ -165,20 +165,20 @@ pub(crate) fn similar_filtered(
         return Ok(Vec::new());
     }
     let pool = fetch_k(k);
-    let eligible = Candidates::new(&index.conn, filters, scope, Some(block_id))?;
+    let eligible = Candidates::new(conn, filters, scope, Some(block_id))?;
     if eligible.is_empty() {
         return Ok(Vec::new());
     }
     let vector_hits = if with_semantic {
-        vector_search(index, &ref_content, pool, &eligible)?
+        index.rank_vectors(&ref_content, pool, |id| eligible.contains(id))?
     } else {
         Vec::new()
     };
     let ref_terms = crate::tokenize::similarity_terms(&ref_content);
-    let bm25_hits = bm25_search(&index.conn, &ref_terms, pool, &eligible)?;
+    let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
     let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
-    let mut results = hydrate(&index.conn, fused)?;
+    let mut results = hydrate(conn, fused)?;
     crate::boost::boost_results(&mut results, &ref_name);
     Ok(results)
 }
@@ -195,41 +195,25 @@ impl Candidates {
     fn new(
         conn: &Connection,
         filters: &Filters,
-        scope: &Scope,
+        scope: &Scope<'_>,
         except: Option<i64>,
     ) -> Result<Self> {
         let only = if matches!(scope, Scope::All) && filters.is_empty() {
             None
         } else {
-            let sql_scope = match scope {
-                Scope::All => Some(PathScope::All),
-                Scope::File(path) => path.to_str().map(PathScope::File),
-                Scope::Directory(path) => path.to_str().map(|prefix| PathScope::Tree {
-                    prefix,
-                    separator: std::path::MAIN_SEPARATOR as u8,
-                }),
-            };
-            let Some(sql_scope) = sql_scope else {
-                // The catalog stores UTF-8 paths; none can match a non-UTF-8 scope.
-                return Ok(Self {
-                    only: Some(HashSet::new()),
-                    except,
-                });
-            };
             let content = if filters.regex.is_some() {
                 "content"
             } else {
                 "NULL"
             };
             let projection = format!("id, file, name, {content}");
-            let (sql, args) = sql_scope.select(&projection, "blocks", "file", "");
+            let (sql, args) = scope.select(&projection, "blocks", "file", "");
             let mut ids = HashSet::new();
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
             while let Some(row) = rows.next()? {
                 let file = Path::new(row.get_ref(1)?.as_str()?);
-                // Keep the Path check as the final authority after comparing stored text.
-                if !scope.contains(file) || !filters.matches_file(file) {
+                if !filters.matches_file(file) {
                     continue;
                 }
                 if let Some(regex) = &filters.regex
@@ -309,8 +293,7 @@ fn exact_definitions(
     Ok(definitions)
 }
 
-/// BM25 over identifier-split terms, OR-matched (mem lesson 08e9fe4:
-/// partial matches rank; full matches rank above partial).
+/// BM25 over identifier-split terms, OR-matched so partial matches rank.
 fn bm25_search(conn: &Connection, terms: &str, k: usize, eligible: &Candidates) -> Result<Channel> {
     let split: Vec<&str> = terms.split_whitespace().collect();
     if split.is_empty() {
@@ -391,23 +374,6 @@ fn fts_search(
         }
     }
     Ok(hits)
-}
-
-/// Vector exact scan. The embedder is constructed from the manifest's
-/// pinned identity — never a default — so query and index vectors live in
-/// the same space.
-fn vector_search(index: &Index, query: &str, k: usize, eligible: &Candidates) -> Result<Channel> {
-    anyhow::ensure!(
-        index.manifest.pending_blocks == 0,
-        "index vectors are pending — run 'og build' before direct semantic retrieval"
-    );
-    if index.vectors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let embedded = index.embed_query(query)?;
-    Ok(index
-        .vectors
-        .top_k_where(&embedded, k, |id| eligible.contains(id)))
 }
 
 // --- hydration ---
@@ -501,14 +467,14 @@ mod tests {
             )?;
         }
         let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, Some("needle"))?;
-        let directory = Scope::Directory(base.to_path_buf());
+        let directory = Scope::Directory(base.to_str().unwrap());
         let candidates = Candidates::new(&conn, &filters, &directory, Some(8))?;
         let ids: Vec<_> = (1..=paths.len() as i64)
             .filter(|&id| candidates.contains(id))
             .collect();
         assert_eq!(ids, [1, 2]);
 
-        let file = Scope::File(target);
+        let file = Scope::File(target.to_str().unwrap());
         let candidates = Candidates::new(&conn, &Filters::default(), &file, None)?;
         assert_eq!(candidates.only, Some(HashSet::from([1])));
         let candidates = Candidates::new(&conn, &filters, &Scope::All, None)?;

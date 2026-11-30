@@ -1,6 +1,4 @@
-//! File block-structure outline. Ported from og v0.0.3 cli/outline.rs:
-//! same scope filtering, path-then-line ordering, default + JSON shapes.
-//! Block rows come from the SQLite catalog instead of omendb metadata.
+//! Catalog blocks grouped by file and rendered in source order.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -8,7 +6,7 @@ use std::path::Path;
 use owo_colors::Style;
 use serde::Serialize;
 
-use crate::context::BlockRow;
+use crate::context::rank::IndexedBlock;
 use crate::output::{color_enabled, display_paths, output_style, printable};
 
 /// One block in an outline listing (1-based lines, matching v0.0.3 output).
@@ -35,11 +33,11 @@ pub struct OutlineFile {
 /// snippets; `max_tokens` caps packed output (see `super::pack` policy).
 pub fn build_outline(
     files: &[String],
-    rows: &[BlockRow],
+    rows: &[IndexedBlock],
     include_skeleton: bool,
     max_tokens: usize,
 ) -> Vec<OutlineFile> {
-    let mut by_file: std::collections::HashMap<&str, Vec<&BlockRow>> = Default::default();
+    let mut by_file: std::collections::HashMap<&str, Vec<&IndexedBlock>> = Default::default();
     for row in rows {
         by_file.entry(row.file.as_str()).or_default().push(row);
     }
@@ -47,6 +45,10 @@ pub fn build_outline(
     let mut out: Vec<OutlineFile> = Vec::with_capacity(files.len());
     let mut budget = super::TokenBudget::new(max_tokens);
     for file in files {
+        let first_file = out.is_empty();
+        if !budget.take(super::estimate_tokens(file) + 1, first_file) {
+            continue;
+        }
         let mut entries: Vec<OutlineEntry> = Vec::new();
         if let Some(blocks) = by_file.get(file.as_str()) {
             for row in blocks {
@@ -55,7 +57,7 @@ pub fn build_outline(
                     + super::estimate_tokens(&row.block_type)
                     + 2
                     + skeleton.as_deref().map(super::estimate_tokens).unwrap_or(0);
-                if !budget.take(cost, !out.is_empty() || !entries.is_empty()) {
+                if !budget.take(cost, first_file && entries.is_empty()) {
                     continue;
                 }
                 entries.push(OutlineEntry {
@@ -67,24 +69,12 @@ pub fn build_outline(
                 });
             }
         }
-        let header_cost = super::estimate_tokens(file) + 1;
-        if entries.is_empty() && !budget.take(header_cost, !out.is_empty()) {
-            continue;
-        }
-        // Header cost only matters when the file contributes nothing; a
-        // file with blocks already paid per-block costs above.
         out.push(OutlineFile {
             file: file.clone(),
             blocks: entries,
         });
     }
     out
-}
-
-/// Legacy JSON shape: `[{file, blocks: [{name, type, line, end_line,
-/// skeleton?}]}]`.
-pub fn outline_json(files: &[OutlineFile]) -> serde_json::Value {
-    serde_json::to_value(files).unwrap_or(serde_json::Value::Null)
 }
 
 pub fn print_default(root: &Path, files: &[OutlineFile]) -> io::Result<()> {
@@ -116,4 +106,28 @@ pub fn print_default(root: &Path, files: &[OutlineFile]) -> io::Result<()> {
         writeln!(out)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::context::outline::build_outline;
+    use crate::context::rank::IndexedBlock;
+
+    #[test]
+    fn budget_includes_the_file_header() {
+        let files = ["a.rs".into(), "an_excessive_path.rs".into()];
+        let rows = files.each_ref().map(|file: &String| IndexedBlock {
+            file: file.clone(),
+            name: "foo".into(),
+            block_type: "function".into(),
+            start_line: 0,
+            end_line: 0,
+            content: String::new(),
+            skeleton: String::new(),
+        });
+        let outline = build_outline(&files, &rows, false, 12);
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].file, "a.rs");
+        assert_eq!(outline[0].blocks.len(), 1);
+    }
 }

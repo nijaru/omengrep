@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::scan::Fingerprint;
-use crate::types::Block;
+use crate::types::{Block, block_text};
 
 /// Version of indexed data, including extraction, catalog and vector layout.
 /// Version 4 adds change timestamps, pending vectors, and source-span keys.
@@ -172,7 +172,8 @@ pub(crate) fn insert_file(
     )?;
 
     for block in blocks {
-        let searchable = crate::tokenize::split_identifiers(&block.embedding_text());
+        let text = block_text(&block.block_type, &block.name, &block.content);
+        let searchable = crate::tokenize::split_identifiers(&text);
         tx.execute(
             "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content, skeleton)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

@@ -1,23 +1,17 @@
-//! Ranked file/symbol context. Ported verbatim from og v0.0.3
-//! cli/context.rs ranking policy: definition weights + cross-file inbound
-//! reference scoring, high-frequency name filtering, count truncation.
-//!
-//! Only the block source changed: rows come from the SQLite catalog instead
-//! of omendb metadata lookups. Scoring math is untouched.
+//! Rank files and symbols using definition weights and cross-file
+//! identifier mentions. Ignore high-frequency names as reference targets.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-const DOC_BLOCK_TYPES: &[&str] = &["text", "section"];
 const SYMBOL_REF_SCORE_CAP: usize = 12;
 const SYMBOL_FILE_SCORE_CAP: usize = 8;
 const FILE_REF_SCORE_CAP: usize = 40;
 const FILE_FILE_SCORE_CAP: usize = 20;
 
-/// A block loaded from the catalog for ranking (0-indexed lines).
-#[derive(Clone)]
-pub struct IndexedBlock {
+/// A block loaded from the catalog (0-indexed lines).
+pub(super) struct IndexedBlock {
     pub file: String,
     pub name: String,
     pub block_type: String,
@@ -25,13 +19,6 @@ pub struct IndexedBlock {
     pub end_line: usize,
     pub content: String,
     pub skeleton: String,
-}
-
-impl IndexedBlock {
-    /// Doc/prose blocks never carry symbol signal.
-    pub fn is_symbol(&self) -> bool {
-        !DOC_BLOCK_TYPES.contains(&self.block_type.as_str())
-    }
 }
 
 #[derive(Default)]
@@ -72,7 +59,7 @@ pub struct RankedFile {
     pub symbols: Vec<RankedSymbol>,
 }
 
-pub fn rank_context(
+pub(super) fn rank_context(
     blocks: &[IndexedBlock],
     num_files: usize,
     symbols_per_file: usize,

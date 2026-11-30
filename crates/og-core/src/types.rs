@@ -24,15 +24,9 @@ pub struct Block {
     pub skeleton: String,
 }
 
-impl Block {
-    pub fn make_id(file: &str, start_line: usize, name: &str) -> String {
-        format!("{file}:{start_line}:{name}")
-    }
-
-    /// Text representation for embedding: "type name\ncontent"
-    pub fn embedding_text(&self) -> String {
-        format!("{} {}\n{}", self.block_type, self.name, self.content)
-    }
+/// Keep the lexical and vector channels on the same block text.
+pub(crate) fn block_text(kind: &str, name: &str, content: &str) -> String {
+    format!("{kind} {name}\n{content}")
 }
 
 /// A search result returned to the user.
@@ -137,7 +131,6 @@ pub struct IndexStats {
     pub skipped: usize,
 }
 
-/// Exit codes matching Python implementation.
-pub const EXIT_MATCH: i32 = 0;
+/// CLI exit status for a completed query that returned no results.
 pub const EXIT_NO_MATCH: i32 = 1;
 pub const EXIT_ERROR: i32 = 2;

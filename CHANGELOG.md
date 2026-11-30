@@ -51,6 +51,10 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
 
 ### Fixed
 
+- Outline includes file headings in its approximate token budget. Context
+  no longer charges the budget for a file it omits.
+- Index loading rejects incompatible vector metadata instead of reporting a
+  generation with unbuilt vectors as ready.
 - Distinct non-UTF-8 paths no longer collapse into one indexed file. The
   index skips unrepresentable paths and checks only the first 8 KiB of
   files it can already identify as binary.

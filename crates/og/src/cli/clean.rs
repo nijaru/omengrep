@@ -2,28 +2,23 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use og_core::index::{self, INDEX_DIR};
+use og_core::index;
 
 pub fn run(path: &Path, quiet: bool) -> Result<()> {
-    let start = index::build_root(path)?;
-    let (root, found) = if start.join(INDEX_DIR).is_dir() {
-        // Includes a legacy or interrupted build without CURRENT.
-        (start.clone(), true)
-    } else {
-        index::find_index_root(&start)
-    };
-    if !found {
-        if !quiet {
-            println!("No index found (looked up from {})", start.display());
-        }
-        return Ok(());
-    }
-    let og_dir = root.join(INDEX_DIR);
-    index::clean(&root)?;
-    if !quiet {
-        println!("Removed index data from {}", og_dir.display());
+    let start = path
+        .canonicalize()
+        .with_context(|| format!("opening clean path {}", path.display()))?;
+    anyhow::ensure!(
+        start.is_dir(),
+        "index root must be a directory: {}",
+        start.display()
+    );
+    match index::clean_nearest(&start)? {
+        Some(dir) if !quiet => println!("Removed index data from {}", dir.display()),
+        None if !quiet => println!("No index found (looked up from {})", start.display()),
+        _ => {}
     }
     Ok(())
 }

@@ -8,6 +8,7 @@ use regex::Regex;
 
 use crate::index;
 use crate::retrieve;
+use crate::scope::Scope;
 use crate::types::{FileRef, SearchResult};
 
 /// Search a query against the nearest index, applying scope and filters
@@ -26,23 +27,22 @@ pub fn run_search(
     if num_results == 0 || query.trim().is_empty() {
         return Ok((start, Vec::new(), false));
     }
-    let (index_root, found) = index::find_index_root(&start);
-    let idx = if found {
-        index::open_for_search(&index_root, quiet, with_semantic)?
+    let (index_root, idx) = if let Some(root) = index::find_index_root(&start)? {
+        (root, index::open_for_search(root, quiet, with_semantic)?)
     } else if auto_build_enabled() {
-        let Some(index) = index::open_on_demand(&index_root, quiet, with_semantic)? else {
-            return Ok((index_root, Vec::new(), false));
+        let Some(index) = index::open_on_demand(&start, quiet, with_semantic)? else {
+            return Ok((start, Vec::new(), false));
         };
-        index
+        (start.as_path(), index)
     } else {
         anyhow::bail!(
             "No index found. Automatic indexing is disabled; run 'og build <directory>'."
         );
     };
-    let scope = Scope::within(&index_root, &start)?;
+    let scope = Scope::within(index_root, &start)?;
     let (hits, lexical) =
         retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)?;
-    Ok((index_root, hits, lexical))
+    Ok((index_root.to_path_buf(), hits, lexical))
 }
 
 fn auto_build_enabled() -> bool {
@@ -68,24 +68,21 @@ pub fn run_similar(
         .canonicalize()
         .with_context(|| format!("opening reference file {}", reference.path.display()))?;
     anyhow::ensure!(abs.is_file(), "reference must be a file: {}", abs.display());
-    let (index_root, found) = index::find_index_root(&abs);
-    anyhow::ensure!(
-        found,
-        "No index found for the reference. Search its directory or run 'og build <directory>'."
-    );
-
-    let scope = match path {
-        Some(path) => Scope::within(
-            &index_root,
-            &path
-                .canonicalize()
-                .with_context(|| format!("opening search path {}", path.display()))?,
-        )?,
-        None => Scope::All,
-    };
-    let idx = index::open_for_search(&index_root, quiet, with_semantic)?;
+    let index_root = index::find_index_root(&abs)?.context(
+        "No index found for the reference. Search its directory or run 'og build <directory>'.",
+    )?;
+    let scope_path = path
+        .map(|path| {
+            path.canonicalize()
+                .with_context(|| format!("opening search path {}", path.display()))
+        })
+        .transpose()?;
+    let scope = scope_path
+        .as_deref()
+        .map_or(Ok(Scope::All), |path| Scope::within(index_root, path))?;
+    let idx = index::open_for_search(index_root, quiet, with_semantic)?;
     let rel = abs
-        .strip_prefix(&index_root)?
+        .strip_prefix(index_root)?
         .to_str()
         .context("reference path is not UTF-8")?;
     let hits = retrieve::similar_filtered(
@@ -96,7 +93,7 @@ pub fn run_similar(
         filters,
         &scope,
     )?;
-    Ok((index_root, hits))
+    Ok((index_root.to_path_buf(), hits))
 }
 
 /// Query restrictions shared by text and similar-code search.
@@ -181,38 +178,5 @@ impl Filters {
             && !file
                 .file_name()
                 .is_some_and(|name| self.excludes.is_match(Path::new(name)))
-    }
-}
-
-pub(crate) enum Scope {
-    All,
-    Directory(PathBuf),
-    File(PathBuf),
-}
-
-impl Scope {
-    fn within(root: &Path, path: &Path) -> Result<Self> {
-        let relative = path.strip_prefix(root).with_context(|| {
-            format!(
-                "search path {} is outside index root {}",
-                path.display(),
-                root.display()
-            )
-        })?;
-        Ok(if relative.as_os_str().is_empty() {
-            Self::All
-        } else if path.is_dir() {
-            Self::Directory(relative.to_path_buf())
-        } else {
-            Self::File(relative.to_path_buf())
-        })
-    }
-
-    pub(crate) fn contains(&self, file: &Path) -> bool {
-        match self {
-            Self::All => true,
-            Self::Directory(dir) => file.starts_with(dir),
-            Self::File(path) => file == path,
-        }
     }
 }

@@ -1,8 +1,7 @@
 //! Vector sidecar: contiguous fp16 rows, one per block, mmapped for search.
 //!
-//! Rows are written in catalog block order during build; row i corresponds
-//! to blocks.rowid i (1-based). Exact rayon scan computes cosine similarity
-//! against a normalized query vector.
+//! Row positions use SQLite-assigned block IDs (1-based). Deleted rows
+//! are zeroed, leaving holes. Queries scan exact cosine similarity.
 
 use std::fs::File;
 use std::path::Path;
@@ -11,13 +10,10 @@ use anyhow::{Context, Result};
 use memmap2::Mmap;
 use rayon::prelude::*;
 
-/// Per-row bytes for fp16 vectors (tk-1i9o scale gate: halves the sidecar
-/// and search RSS vs f32; cosine deviation < 1e-3 on 256-d unit vectors).
+/// Bytes per vector component in the fp16 sidecar.
 const FP16_BYTES: usize = 2;
 
-/// Minimum cosine similarity for a hit. Filters channel noise: unrelated
-/// texts hover near 0 (random 256-d pairs std-dev ~0.06), related code sits
-/// well above. Revisit when tk-7wp8 swaps in a real model.
+/// Reject low similarities and zero-filled rows before fusion.
 const SIMILARITY_FLOOR: f32 = 0.30;
 
 /// An open vector store for a published generation.
@@ -28,14 +24,6 @@ pub struct VectorStore {
 }
 
 impl VectorStore {
-    pub(crate) fn empty() -> Self {
-        Self {
-            mmap: None,
-            dims: 0,
-            row_bytes: 0,
-        }
-    }
-
     /// Open `vectors-000.bin` with `dims` dimensions, fp16 rows.
     pub fn open(path: &Path, dims: usize) -> Result<Self> {
         let file =
@@ -53,6 +41,8 @@ impl VectorStore {
             None
         } else {
             Some(
+                // SAFETY: Published files are never modified in place by og.
+                // Refresh writes a separate staging copy; clean only unlinks.
                 unsafe { Mmap::map(&file) }
                     .with_context(|| format!("mmapping vector store {}", path.display()))?,
             )
@@ -72,10 +62,6 @@ impl VectorStore {
         self.mmap.is_none()
     }
 
-    pub fn dims(&self) -> usize {
-        self.dims
-    }
-
     fn row(&self, i: usize) -> &[u8] {
         &self.mmap.as_deref().expect("nonempty vector store")
             [i * self.row_bytes..(i + 1) * self.row_bytes]
@@ -83,7 +69,8 @@ impl VectorStore {
 
     /// Exact cosine scan: top-k (block rowid, similarity) pairs.
     /// `query` must be unit-normalized. Rowids are 1-based, matching blocks.id.
-    pub fn top_k(&self, query: &[f32], k: usize) -> Vec<(i64, f32)> {
+    #[cfg(test)]
+    fn top_k(&self, query: &[f32], k: usize) -> Vec<(i64, f32)> {
         self.top_k_where(query, k, |_| true)
     }
 
@@ -166,11 +153,6 @@ impl VectorWriter {
             dims,
             max_row: rows,
         })
-    }
-
-    /// Current row count (== max rowid written).
-    pub fn rows(&self) -> i64 {
-        self.max_row
     }
 
     fn row_bytes(&self) -> usize {

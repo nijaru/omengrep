@@ -23,7 +23,8 @@ Build: Scan -> Extract -> Catalog (SQLite FTS5); optional embedding -> Vectors (
 Search: BM25 + trigram + optional exact vector scan -> RRF fuse -> Code-aware boost -> Results
 
 Index generations (.og/):
-- Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically
+- Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically.
+- An opened `index/snapshot.rs` snapshot keeps its catalog, manifest, and vector store together; never update published files in place.
 - Generation identity includes content, model, schema, and the pending vector count.
 - Use SQLite-assigned rowids for vector positions: SQLite reuses freed max rowids, so don't append by arithmetic.
 - Searching: walks up to find index, filters results to search scope, stale-check auto-updates before search
@@ -45,12 +46,14 @@ crates/og/          # CLI binary (usage-rs): search, build, status, clean, outli
 crates/og-core/     # All product logic
 ├── lib.rs          # Re-exports
 ├── types.rs        # Block, SearchResult, FileRef
-├── index.rs        # Generations, incremental builds, atomic CURRENT publish, open
+├── index.rs        # Incremental builds, generation publication and cleanup
+├── index/snapshot.rs # Validated, read-only generation and pinned-model queries
 ├── catalog.rs      # SQLite: files, blocks, block_fts, block_trigram (SCHEMA_VERSION)
 ├── vectors.rs      # mmap fp16 sidecar, rayon exact scan, position-addressed writer
 ├── retrieve.rs     # BM25 + trigram + vector channels, RRF fusion
 ├── search.rs       # Query surface incl. file#name / file:line refs
-├── context/        # outline + ranked context packing (ported policy)
+├── context/        # Outline + ranked context packing
+├── scope.rs        # Shared path scoping for search, outline, and context
 ├── model/          # Embedder trait, native potion loader, deterministic test embedder
 ├── extract/        # Tree-sitter extraction coordinator (25 languages)
 ├── scan.rs         # File walker (ignore crate, gitignore-aware)

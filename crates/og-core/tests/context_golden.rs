@@ -1,4 +1,4 @@
-//! Golden tests for the tk-4z53 outline/context port: exact JSON shapes
+//! Golden tests for outline and ranked context: JSON shapes
 //! against a fixed fixture (deterministic embedder — no model download).
 //!
 //! The ranking math and JSON shapes are the v0.0.3 baseline; the goldens
@@ -65,7 +65,7 @@ fn outline_skeleton_golden() {
         false, // quiet
     )
     .unwrap();
-    let json = serde_json::to_string_pretty(&context::outline_json(&files)).unwrap();
+    let json = serde_json::to_value(&files).unwrap();
     let expected = r#"[
   {
     "blocks": [
@@ -108,7 +108,10 @@ fn outline_skeleton_golden() {
     "file": "src/alpha.rs"
   }
 ]"#;
-    assert_eq!(json, expected);
+    assert_eq!(
+        json,
+        serde_json::from_str::<serde_json::Value>(expected).unwrap()
+    );
 }
 
 #[test]
@@ -141,7 +144,7 @@ fn outline_includes_prose_but_context_excludes_it() {
 fn context_golden() {
     let dir = fixture();
     let (_, ranked) = context::run_context(dir.path(), 5, 3, false, 8000, false).unwrap();
-    let json = serde_json::to_string_pretty(&context::context_json(&ranked)).unwrap();
+    let json = serde_json::to_value(&ranked).unwrap();
     let expected = r#"[
   {
     "definition_score": 10.0,
@@ -207,7 +210,10 @@ fn context_golden() {
     ]
   }
 ]"#;
-    assert_eq!(json, expected);
+    assert_eq!(
+        json,
+        serde_json::from_str::<serde_json::Value>(expected).unwrap()
+    );
 }
 
 #[test]
@@ -230,57 +236,6 @@ fn outline_empty_scope_returns_no_files() {
     let (_, ranked) =
         context::run_context(&dir.path().join("src/empty"), 12, 5, false, 8000, false).unwrap();
     assert!(ranked.is_empty());
-}
-
-#[test]
-fn scope_matches_legacy_rule() {
-    assert!(context::scope_matches("src/a.rs", None));
-    assert!(context::scope_matches("src/a.rs", Some("src/a.rs")));
-    assert!(context::scope_matches("src/nested/a.rs", Some("src")));
-    assert!(!context::scope_matches("src/a.rs", Some("src/a")));
-    assert!(!context::scope_matches("other/b.rs", Some("src")));
-    // LIKE metacharacters must not act as wildcards.
-    assert!(!context::scope_matches("src100/a.rs", Some("src_")));
-    assert!(context::scope_matches("src_/a.rs", Some("src_")));
-}
-
-#[test]
-fn context_sql_scope_is_case_sensitive_and_component_bounded() -> anyhow::Result<()> {
-    // Use SQLite directly so case-only siblings also work on case-insensitive filesystems.
-    let conn = rusqlite::Connection::open_in_memory()?;
-    og_core::catalog::init_schema(&conn)?;
-    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
-    for path in [
-        "Mod/a.rs",
-        "Mod/sub/b.rs",
-        "mod/a.rs",
-        "Module/a.rs",
-        "Mod0/a.rs",
-    ]
-    .map(native)
-    {
-        conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [&path])?;
-        conn.execute(
-            "INSERT INTO blocks VALUES (NULL, ?1, ?1, 'function', '', 0, 0, '', '', 1)",
-            [&path],
-        )?;
-    }
-    conn.execute(
-        "INSERT INTO files VALUES (?1, 0, 0, 0, '')",
-        [native("Mod/empty.rs")],
-    )?;
-
-    let files = context::files_in_scope(&conn, Some("Mod"))?;
-    assert_eq!(
-        files,
-        ["Mod/a.rs", "Mod/empty.rs", "Mod/sub/b.rs"].map(native)
-    );
-    let files = context::files_in_scope(&conn, Some(&native("Mod/a.rs")))?;
-    assert_eq!(files, [native("Mod/a.rs")]);
-    let blocks = context::load_block_rows(&conn, Some("Mod"), false)?;
-    let paths: Vec<_> = blocks.iter().map(|row| row.file.as_str()).collect();
-    assert_eq!(paths, ["Mod/a.rs", "Mod/sub/b.rs"].map(native));
-    Ok(())
 }
 
 #[test]
