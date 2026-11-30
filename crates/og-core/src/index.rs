@@ -27,6 +27,11 @@ use crate::vectors::{VectorStore, VectorWriter};
 
 pub const INDEX_DIR: &str = ".og";
 
+const FIRST_SEARCH_BUDGET: scan::Budget = scan::Budget {
+    entries: 4_000,
+    bytes: 32 * 1024 * 1024,
+};
+
 /// A published, opened index generation ready for search.
 pub struct Index {
     dir: PathBuf,
@@ -218,7 +223,57 @@ fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
         .map(|idx| catalog::file_fingerprints(&idx.conn))
         .transpose()?
         .unwrap_or_default();
-    scan::plan(root, previous)
+    scan::plan(root, previous, None)
+}
+
+/// First text search can build within the requested directory, never
+/// its parent. Refuse oversized requests before taking the writer lock
+/// or loading the model. An empty directory needs neither an index nor a
+/// model.
+pub(crate) fn open_on_demand(root: &Path, quiet: bool) -> Result<Option<Index>> {
+    anyhow::ensure!(
+        root.is_dir(),
+        "No index found for {}; search a directory or run 'og build <directory>'",
+        root.display()
+    );
+    let home = std::env::home_dir().and_then(|dir| dir.canonicalize().ok());
+    anyhow::ensure!(
+        root.parent().is_some() && home.as_deref() != Some(root),
+        "Won't auto-index {}. Search a narrower directory or run 'og build' explicitly.",
+        root.display()
+    );
+
+    let changes = scan::plan(root, Default::default(), Some(FIRST_SEARCH_BUDGET))
+        .with_context(|| {
+            format!(
+                "Cannot auto-index {}. Search a narrower directory or run 'og build' explicitly.",
+                root.display()
+            )
+        })?
+        .load()?;
+    if changes
+        .changed
+        .iter()
+        .all(|file| file.source.trim().is_empty())
+    {
+        return Ok(None);
+    }
+
+    let og_dir = root.join(INDEX_DIR);
+    let lock = lock_writer(&og_dir)?;
+    // Another process may have initialized this root during the scan.
+    // Reuse its generation and pinned model, not our default model.
+    if og_dir.join("CURRENT").try_exists()? {
+        drop(changes);
+        drop(lock);
+        return open_fresh(root, quiet).map(Some);
+    }
+    if !quiet {
+        eprintln!("Building index for {} (first search)", root.display());
+    }
+    let embedder = crate::model::default_embedder()?;
+    publish(root, None, changes, embedder.as_ref(), quiet)?;
+    Index::open(root).map(Some)
 }
 
 /// Apply changes against their base while the caller holds the writer lock.

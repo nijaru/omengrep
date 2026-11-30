@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -174,8 +175,15 @@ fn should_skip(path: &Path) -> bool {
 struct Candidate {
     path: PathBuf,
     relative: String,
+    size: u64,
     mtime: i64,
     tracked: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub entries: usize,
+    pub bytes: u64,
 }
 
 /// One metadata comparison against an index generation. An untracked
@@ -184,6 +192,7 @@ pub(crate) struct Plan {
     candidates: Vec<Candidate>,
     removed: Vec<String>,
     unchanged: usize,
+    bounded: bool,
 }
 
 pub(crate) struct SourceFile {
@@ -211,7 +220,7 @@ impl Plan {
             return Ok(true);
         }
         for file in &self.candidates {
-            if read_text(&file.path)?.is_some() {
+            if read_text(file, self.bounded)?.is_some() {
                 return Ok(true);
             }
         }
@@ -226,7 +235,7 @@ impl Plan {
             unchanged: self.unchanged,
         };
         let read = |file: Candidate| {
-            let source = read_text(&file.path)?;
+            let source = read_text(&file, self.bounded)?;
             Ok::<_, anyhow::Error>((file, source))
         };
         let files = if self.candidates.len() <= 1 {
@@ -255,9 +264,14 @@ impl Plan {
     }
 }
 
-pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Result<Plan> {
+pub(crate) fn plan(
+    root: &Path,
+    mut previous: HashMap<String, (i64, i64)>,
+    budget: Option<Budget>,
+) -> Result<Plan> {
     let mut unchanged = 0;
     let mut candidates = Vec::new();
+    let mut bytes = 0;
     let walker = WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
@@ -265,7 +279,14 @@ pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Re
         .git_exclude(true)
         .follow_links(false)
         .build();
-    for entry in walker {
+    for (visited, entry) in walker.enumerate() {
+        if let Some(budget) = budget {
+            anyhow::ensure!(
+                visited < budget.entries,
+                "more than {} directory entries",
+                budget.entries
+            );
+        }
         let entry = entry.with_context(|| format!("scanning {}", root.display()))?;
         let path = entry.path();
         if entry.file_type().is_none_or(|ft| !ft.is_file()) || should_skip(path) {
@@ -281,6 +302,14 @@ pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Re
         if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
             continue;
         }
+        if let Some(budget) = budget {
+            bytes += meta.len();
+            anyhow::ensure!(
+                bytes <= budget.bytes,
+                "more than {} MiB of source files",
+                budget.bytes / (1024 * 1024)
+            );
+        }
         let relative = path.strip_prefix(root)?.to_string_lossy();
         let prior = previous.remove(relative.as_ref());
         let mtime = metadata_mtime(&meta);
@@ -290,6 +319,7 @@ pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Re
             candidates.push(Candidate {
                 path: path.to_path_buf(),
                 relative: relative.into_owned(),
+                size: meta.len(),
                 mtime,
                 tracked: prior.is_some(),
             });
@@ -299,6 +329,7 @@ pub(crate) fn plan(root: &Path, mut previous: HashMap<String, (i64, i64)>) -> Re
         candidates,
         removed: previous.into_keys().collect(),
         unchanged,
+        bounded: budget.is_some(),
     })
 }
 
@@ -310,13 +341,31 @@ fn metadata_mtime(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn read_text(path: &Path) -> Result<Option<String>> {
-    let raw = match std::fs::read(path) {
-        Ok(raw) => raw,
+fn read_text(candidate: &Candidate, bounded: bool) -> Result<Option<String>> {
+    let path = &candidate.path;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    if raw.len() as u64 > MAX_FILE_SIZE || raw[..raw.len().min(8192)].contains(&0) {
+    let limit = if bounded {
+        candidate.size
+    } else {
+        MAX_FILE_SIZE
+    };
+    let mut raw = Vec::with_capacity(candidate.size as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if raw.len() as u64 > limit {
+        anyhow::ensure!(
+            !bounded,
+            "{} grew while scanning; retry the search",
+            path.display()
+        );
+        return Ok(None);
+    }
+    if raw[..raw.len().min(8192)].contains(&0) {
         return Ok(None);
     }
     Ok(String::from_utf8(raw).ok())
@@ -340,4 +389,26 @@ pub(crate) fn count_ignore_files(root: &Path) -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::scan::{Budget, plan};
+
+    #[test]
+    fn bounded_plan_cannot_read_more_bytes_than_it_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("source.txt");
+        std::fs::write(&file, "ab").unwrap();
+        let budget = Budget {
+            entries: 2,
+            bytes: 2,
+        };
+        let planned = plan(dir.path(), Default::default(), Some(budget)).unwrap();
+        std::fs::write(&file, "abc").unwrap();
+        let Err(error) = planned.load() else {
+            panic!("a file grew beyond the bytes reserved in the plan");
+        };
+        assert!(error.to_string().contains("grew while scanning"));
+    }
 }

@@ -220,14 +220,65 @@ fn incremental_update_on_search() {
 }
 
 #[test]
-fn no_index_exits_2() {
+fn no_index_exits_2_when_auto_build_is_disabled() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("test.rs"), "fn main() {}").unwrap();
 
-    og().args(["-q", "query", tmp.path().to_str().unwrap()])
+    og().env("OG_AUTO_BUILD", "0")
+        .args(["-q", "query", tmp.path().to_str().unwrap()])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("No index found"));
+        .stderr(predicate::str::contains("Automatic indexing is disabled"));
+    assert!(!tmp.path().join(".og").exists());
+}
+
+#[test]
+fn cold_file_search_does_not_index_the_parent() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("test.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+
+    og().env_remove("OG_AUTO_BUILD")
+        .args(["-q", "query", file.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("search a directory"));
+    assert!(!tmp.path().join(".og").exists());
+}
+
+#[test]
+fn large_cold_search_refuses_before_writing_an_index_or_fetching_the_model() {
+    let tmp = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    // Sparse files put the directory over the aggregate budget while
+    // each file stays within the per-file limit.
+    for i in 0..34 {
+        let file = std::fs::File::create(tmp.path().join(format!("sample{i}.txt"))).unwrap();
+        file.set_len(1_000_000).unwrap();
+    }
+
+    og().env_remove("OG_AUTO_BUILD")
+        .env("HF_HOME", cache.path())
+        .args(["-q", "query", tmp.path().to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("more than 32 MiB"))
+        .stderr(predicate::str::contains("Downloading embedding model").not());
+    assert!(!tmp.path().join(".og").exists());
+    assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn cold_empty_directory_is_no_match_without_an_index() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("empty.txt"), " \n").unwrap();
+    og().env_remove("OG_AUTO_BUILD")
+        .args(["-q", "--json", "query", tmp.path().to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stdout("[]\n")
+        .stderr("");
+    assert!(!tmp.path().join(".og").exists());
 }
 
 // --- search ---

@@ -16,7 +16,9 @@ them. Old `.og` indexes are not readable by 0.0.4 and vice versa.
   embedder hatch (no model download, no semantic signal).
 - Incremental builds: fingerprint diffing re-embeds only changed files;
   generations publish atomically via CURRENT; stale auto-update before
-  search; `OG_AUTO_BUILD=1` auto-indexing.
+  search.
+- Text queries auto-index small directories on first use. Larger scopes
+  require an explicit build; `OG_AUTO_BUILD=0` disables first-use indexing.
 - `bench/`: deterministic corpus generator, scale/parity/eval harnesses,
   repo qrels fixture, and measured gate results in `bench/results/`.
 - Measured gates (M3 Max, 16 cores): query p99 575ms at 500k blocks,

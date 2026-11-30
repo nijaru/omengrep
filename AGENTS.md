@@ -7,8 +7,8 @@
 ```bash
 cargo build --release                 # Build
 cargo install --path crates/og       # Install binary (crates.io name: omengrep)
-og build ./src                        # Build index (required first)
-og "query" ./src                      # Semantic search (text query)
+og "query" ./src                      # Search; auto-index a small directory
+og build ./src                        # Warm, build, or repair explicitly
 og file.rs#func                       # Find similar code (by name)
 og file.rs:42                         # Find similar code (by line)
 og outline ./src --skeleton           # Structural signatures
@@ -101,7 +101,7 @@ bench/              # Corpus generator, scale/parity/eval harnesses, qrels, resu
 
 ## Key Behaviors
 
-- `OG_AUTO_BUILD=1` — auto-build index on search if missing
+- First text search auto-indexes a bounded directory if no enclosing index exists. `OG_AUTO_BUILD=0` disables this; use `og build` for larger scopes.
 - Auto-update: search detects stale files and re-indexes before searching
 - Generations: builds publish atomically via CURRENT; incremental rebuilds re-embed changed files only; `og build --force` for full rebuilds
 - Model identity pins the vector space: query embedding always uses the manifest's model; model/schema change forces full rebuild

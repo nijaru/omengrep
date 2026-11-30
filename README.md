@@ -4,27 +4,12 @@ Local semantic code search: hybrid BM25 + static embeddings, single binary, no d
 
 ```bash
 cargo install --path crates/og
-og build ./src
-og "authentication flow" ./src
+og "authentication flow" .
 ```
 
 ## What it does
 
 Use a few words to find relevant source when you don't know what the repo calls it. omengrep searches functions, methods, and other code blocks alongside passages from docs, config, and other text files. It combines keyword ranking with a small local embedding model, so "error handling" can find `errorHandler()` and `AppError` even when the phrase isn't present.
-
-```bash
-$ og build ./src
-Indexed 418 blocks from 62 files
-
-$ og "error handling" ./src
-crates/og-core/src/search.rs:63 function run_similar
-  pub fn run_similar(ref_path: &str, line: Option<usize>, name: Option<&str>, k: usize) -> Result<Vec<SearchResult>> {
-
-crates/og-core/src/boost.rs:1 module boost
-  //! Code-aware ranking boosts: exact-name match, type match, path match.
-
-2 results (0.27s)
-```
 
 | Query            | grep finds                | omengrep finds                |
 | ---------------- | ------------------------- | ----------------------------- |
@@ -50,8 +35,8 @@ The embedding model (~33 MB) downloads automatically on first use — announced 
 ## Usage
 
 ```bash
-og build [path]                # Build index (required first)
-og "query" [path]              # Search
+og "query" [path]              # Search; index a small directory on first use
+og build [path]                # Build, warm, or repair an index explicitly
 og file.rs#func_name           # Find code similar to a named block
 og file.rs:42                  # Find code similar to a specific line (1-based)
 og outline [path]              # Show indexed block structure
@@ -75,9 +60,11 @@ og outline --skeleton .        # Full signatures without bodies
 og context -n 12 --symbols 5 . # Ranked files/symbols, token-budgeted
 ```
 
-Set `OG_AUTO_BUILD=1` to build the index automatically on first search. Searching a changed tree auto-updates the index first; a failed refresh is reported as an error.
+A query uses the nearest enclosing index if there is one. Otherwise, it indexes the requested directory (the current directory by default), up to 4,000 scanned entries and 32 MiB of candidate files. For a larger tree, your home directory, or a filesystem root, narrow the path or run `og build` explicitly. A single-file scope never triggers an index build in its parent. Set `OG_AUTO_BUILD=0` to disable first-search indexing. A new index includes vectors even if the first query uses `--no-semantic`.
 
-Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search, outline, and context report 1-based lines. In the terminal, a search hit links to the start of its preview, which can open deeper in a block when query terms match there. JSON keeps the full block and its original range.
+File-reference similarity, outline, and context use an existing index. Searching a changed tree refreshes it first; a failed refresh is reported as an error.
+
+Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search, outline, and context report paths relative to the index root and 1-based lines. In the terminal, a search hit links to the start of its preview, which can open deeper in a block when query terms match there. JSON keeps the full block and its original range.
 
 Exit codes: 0 = match found, 1 = no match, 2 = error.
 

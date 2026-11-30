@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
-use crate::index::{self, Index};
+use crate::index;
 use crate::retrieve;
 use crate::types::{FileRef, SearchResult};
 
@@ -23,37 +23,33 @@ pub fn run_search(
     let start = path
         .canonicalize()
         .with_context(|| format!("opening search path {}", path.display()))?;
-    let (mut index_root, found) = index::find_index_root(&start);
+    if num_results == 0 || query.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let (index_root, found) = index::find_index_root(&start);
     let idx = if found {
         index::open_fresh(&index_root, quiet)?
     } else if auto_build_enabled() {
-        if start.is_file() {
-            index_root = start
-                .parent()
-                .context("missing parent directory")?
-                .to_path_buf();
-        }
-        let embedder = crate::model::default_embedder()?;
-        index::build_with(
-            &index_root,
-            embedder.as_ref(),
-            quiet,
-            index::Incremental::Auto,
-        )?;
-        Index::open(&index_root)?
+        let Some(index) = index::open_on_demand(&index_root, quiet)? else {
+            return Ok((Vec::new(), false));
+        };
+        index
     } else {
         anyhow::bail!(
-            "No index found. Run 'og build' first.\nTip: OG_AUTO_BUILD=1 enables auto-indexing."
+            "No index found. Automatic indexing is disabled; run 'og build <directory>'."
         );
     };
     let scope = Scope::within(&index_root, &start)?;
     retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)
 }
 
-pub(crate) fn auto_build_enabled() -> bool {
-    std::env::var("OG_AUTO_BUILD")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
+fn auto_build_enabled() -> bool {
+    std::env::var_os("OG_AUTO_BUILD").is_none_or(|value| {
+        matches!(
+            value.to_string_lossy().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
 }
 
 /// Similar-code search from a file reference (file#name, file:line, file).

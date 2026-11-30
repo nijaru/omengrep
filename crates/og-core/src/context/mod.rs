@@ -67,8 +67,7 @@ impl TokenBudget {
     }
 }
 
-/// Open the nearest index for a read path, with v0.0.3 behaviors:
-/// OG_AUTO_BUILD auto-build when missing, stale auto-update when found.
+/// Nearest published index and the requested path's scope within it.
 pub struct ScopedIndex {
     pub index_root: PathBuf,
     pub scope: Option<String>,
@@ -78,22 +77,11 @@ pub struct ScopedIndex {
 pub fn open_scoped(path: &Path, quiet: bool) -> Result<ScopedIndex> {
     let start = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let (index_root, found) = index::find_index_root(&start);
-    let index = if found {
-        index::open_fresh(&index_root, quiet)?
-    } else if crate::search::auto_build_enabled() {
-        let embedder = crate::model::default_embedder()?;
-        index::build_with(
-            &index_root,
-            embedder.as_ref(),
-            quiet,
-            index::Incremental::Auto,
-        )?;
-        Index::open(&index_root)?
-    } else {
-        anyhow::bail!(
-            "No index found. Run 'og build' first.\nTip: OG_AUTO_BUILD=1 enables auto-indexing."
-        );
-    };
+    anyhow::ensure!(
+        found,
+        "No index found. Search a directory first or run 'og build <directory>'."
+    );
+    let index = index::open_fresh(&index_root, quiet)?;
 
     let scope = start
         .strip_prefix(&index_root)
