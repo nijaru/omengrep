@@ -115,6 +115,29 @@ pub fn run_outline(
     max_tokens: usize,
     quiet: bool,
 ) -> Result<(PathBuf, Vec<OutlineFile>)> {
+    if path.is_file() && crate::index::find_index_root(&path.canonicalize()?)?.is_none() {
+        let abs = path.canonicalize()?;
+        let root = abs.parent().unwrap().to_owned();
+        let file = abs.file_name().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&abs)?;
+        let blocks = crate::extract::Extractor::new().extract(&file, &source)?;
+        let rows: Vec<_> = blocks
+            .into_iter()
+            .map(|b| rank::IndexedBlock {
+                file: b.file,
+                name: b.name,
+                block_type: b.block_type,
+                start_line: b.start_line,
+                end_line: b.end_line,
+                content: b.content,
+                skeleton: b.skeleton,
+            })
+            .collect();
+        return Ok((
+            root,
+            build_outline(&[file], &rows, include_skeleton, max_tokens),
+        ));
+    }
     in_scope(path, quiet, |conn, scope| {
         let files = files_in_scope(conn, scope)?;
         let rows = load_blocks(conn, scope, true)?;

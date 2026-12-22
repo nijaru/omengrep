@@ -41,7 +41,7 @@ pub(crate) fn output_style(enabled: bool) -> impl Fn(Style) -> Style {
 
 /// Escape embedded controls in display text without rewriting the bytes
 /// returned in JSON or NUL-delimited paths. Source indentation may use tabs.
-pub(crate) fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
+pub fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
     let escape = |ch: char| ch.is_control() && !(preserve_tab && ch == '\t');
     if !value.chars().any(escape) {
         return Cow::Borrowed(value);

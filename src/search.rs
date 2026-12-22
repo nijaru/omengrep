@@ -27,22 +27,112 @@ pub fn run_search(
     if num_results == 0 || query.trim().is_empty() {
         return Ok((start, Vec::new(), false));
     }
-    let (index_root, idx) = if let Some(root) = index::find_index_root(&start)? {
+    let Some((root, idx)) = open_scope(&start, quiet, with_semantic)? else {
+        return Ok((start, Vec::new(), false));
+    };
+    let scope = Scope::within(&root, &start)?;
+    let (hits, lexical) =
+        retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)?;
+    Ok((root, hits, lexical))
+}
+
+fn open_scope(
+    start: &Path,
+    quiet: bool,
+    with_semantic: bool,
+) -> Result<Option<(PathBuf, index::Index)>> {
+    let (index_root, idx) = if let Some(root) = index::find_index_root(start)? {
         (root, index::open_for_search(root, quiet, with_semantic)?)
     } else if auto_build_enabled() {
-        let Some(index) = index::open_on_demand(&start, quiet, with_semantic)? else {
-            return Ok((start, Vec::new(), false));
+        let Some(idx) = index::open_on_demand(start, quiet, with_semantic)? else {
+            return Ok(None);
         };
-        (start.as_path(), index)
+        (start, idx)
     } else {
         anyhow::bail!(
             "No index found. Automatic indexing is disabled; run 'og build <directory>'."
         );
     };
-    let scope = Scope::within(index_root, &start)?;
-    let (hits, lexical) =
-        retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)?;
-    Ok((index_root.to_path_buf(), hits, lexical))
+    Ok(Some((index_root.to_owned(), idx)))
+}
+
+/// Share a refreshed snapshot across query variants. Interleave by rank:
+/// neither raw retrieval scores nor IDF are comparable across collections.
+pub fn explore(
+    queries: &[String],
+    paths: &[PathBuf],
+    limit: usize,
+    budget: usize,
+    semantic: bool,
+) -> Result<Vec<(PathBuf, SearchResult)>> {
+    use std::collections::HashMap;
+    anyhow::ensure!(
+        budget > 0 && limit > 0,
+        "budget and result limit must be positive"
+    );
+    let mut origins = HashMap::new();
+    let mut ranked = Vec::new();
+    let filters = Filters::default();
+    let default = [PathBuf::from(".")];
+    for path in if paths.is_empty() {
+        &default[..]
+    } else {
+        paths
+    } {
+        let start = path
+            .canonicalize()
+            .with_context(|| format!("opening search path {}", path.display()))?;
+        let Some((root, idx)) = open_scope(&start, true, semantic)? else {
+            continue;
+        };
+        let scope = Scope::within(&root, &start)?;
+        for query in queries {
+            let (mut hits, lexical) = retrieve::search_with_signal(
+                &idx,
+                query,
+                limit.max(8),
+                semantic,
+                &filters,
+                &scope,
+            )?;
+            if lexical {
+                retrieve::expand(&idx, query, &mut hits, &filters, &scope)?;
+            }
+            for (rank, mut hit) in hits.into_iter().enumerate() {
+                let abs = root
+                    .join(&hit.file)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("non-UTF8 path"))?;
+                let relative = std::mem::replace(&mut hit.file, abs.clone());
+                origins
+                    .entry(abs)
+                    .or_insert_with(|| (root.clone(), relative));
+                ranked.push((rank, hit));
+            }
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let hits: Vec<_> = ranked.into_iter().map(|(_, hit)| hit).collect();
+    Ok(
+        crate::evidence::select_limited(&hits, &queries.join(" "), budget, limit)
+            .into_iter()
+            .map(|mut hit| {
+                let (root, file) = &origins[&hit.file];
+                hit.file = file.clone();
+                (root.clone(), hit)
+            })
+            .collect(),
+    )
+}
+
+pub fn references(name: &str, path: &Path) -> Result<(PathBuf, Vec<crate::relations::Relation>)> {
+    let start = path.canonicalize()?;
+    let root = index::find_index_root(&start)?.context("No index found; run og build first")?;
+    let idx = index::open_for_search(root, true, false)?;
+    let mut refs = idx.lookup_refs(name, None)?;
+    refs.retain(|r| root.join(&r.file).starts_with(&start));
+    Ok((root.to_owned(), refs))
 }
 
 fn auto_build_enabled() -> bool {

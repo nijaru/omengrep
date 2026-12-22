@@ -32,12 +32,16 @@ cargo install --locked --path .  # installs og
 
 The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it, and `og model install` downloads the model ahead of time.
 
-**Upgrading from 0.0.3 or an older development build?** Run `og build` (or `og build --no-semantic`) at the project root to recreate an incompatible index.
+**Upgrading an index created before occurrence indexing (schema 5)?** Run `og build` (or `og build --no-semantic`) at the project root to recreate an incompatible index.
 
 ## Usage
 
 ```bash
 og "query" [path]              # Search; index a small directory on first use
+og explore "query" [paths...]  # Gather related excerpts across scopes
+og refs name [path]            # Observed identifier uses in an indexed scope
+og files "query" [paths...]    # Rank paths without reading file contents
+og show 'file.rs#func_name'    # Read a block directly, also accepts file.rs:42
 og build [path]                # Build, warm, or repair an index explicitly
 og similar 'file.rs#func_name' # Find code similar to a named block
 og similar file.rs:42          # Find code similar to a specific line (1-based)
@@ -66,13 +70,24 @@ og context -n 12 --symbols 5 . # Ranked files/symbols, token-budgeted
 
 A query uses the nearest enclosing index if there is one. Otherwise, it indexes the requested directory (the current directory by default), up to 4,000 scanned entries and 32 MiB of candidate files. For a larger tree, your home directory, or a filesystem root, narrow the path or run `og build` explicitly. A single-file scope never triggers an index build in its parent. Set `OG_AUTO_BUILD=0` to disable first-search indexing. Keyword-only searches build and refresh the catalog without the model. A later semantic search fills in missing vectors without rereading unchanged source.
 
-`similar`, `outline`, and `context` use an existing index. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
+`similar`, `refs`, directory `outline`, and `context` use an existing index. A single-file outline also works without one. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
 
 Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
 Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews link to the line they start on; JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
 
 Search, similarity, outline, and context exit with 0 for results, 1 for no results (`[]` in JSON mode), or 2 for an error.
+
+### Gather related source
+
+```bash
+og explore "index refresh" --also "detect edits" src tests --budget 1500 --json
+og refs open_for_search src --json
+```
+
+`explore` interleaves ranked results across paths and optional additional queries. It can follow one hop from leading lexical matches to a unique in-scope definition by call or import name, or to the first block of a local inline Markdown link. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. JSON ranges refer to the returned excerpts, not entire definitions.
+
+`--budget` estimates source tokens at four characters each, excluding metadata. The first matching line can exceed the budget. Use `-n` to limit excerpts and `--no-semantic` to avoid the model. `refs` reports syntax-based observations by exact name with 1-based lines and byte columns. Coverage varies by language; it cannot prove caller identity or absence.
 
 ### Shell completions
 
@@ -114,7 +129,7 @@ A bare query that matches a function, method, or class name exactly (including c
 ├── CURRENT                  # pointer file: published generation name
 └── generations/
     └── g-<hash>/            # content + model + schema hash
-        ├── catalog.sqlite   # files, blocks, block_fts, block_trigram
+        ├── catalog.sqlite   # files, blocks, relations, block_fts, block_trigram
         ├── vectors-000.bin  # fp16 rows at blocks.id positions, when built
         └── manifest.json    # model identity, dimensions, pending vectors, schema
 ```

@@ -7,11 +7,13 @@
 mod boost;
 mod catalog;
 pub mod context;
-mod extract;
+pub mod evidence;
+pub mod extract;
 pub mod index;
 pub mod manifest;
 pub mod model;
 pub mod output;
+pub mod relations;
 pub mod retrieve;
 mod scan;
 mod scope;

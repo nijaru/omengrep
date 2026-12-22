@@ -114,6 +114,21 @@ impl Index {
         &self.conn
     }
 
+    /// Indexed file-local occurrences of `name` (calls, imports, or
+    /// references as filtered). Candidates only — no target is resolved.
+    pub fn lookup_refs(
+        &self,
+        name: &str,
+        kind: Option<crate::relations::RelationKind>,
+    ) -> Result<Vec<crate::relations::Relation>> {
+        crate::relations::lookup_refs(&self.conn, name, kind)
+    }
+
+    /// Distinct call names indexed for `file`, in first-occurrence order.
+    pub fn likely_called_names_in_file(&self, file: &str) -> Result<Vec<String>> {
+        crate::relations::likely_called_names_in_file(&self.conn, file)
+    }
+
     pub(super) fn accepts_model(&self, model: &dyn Embedder) -> bool {
         self.vectors.is_none() || self.model_matches(model)
     }

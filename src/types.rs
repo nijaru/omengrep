@@ -129,6 +129,9 @@ pub struct IndexStats {
     pub files: usize,
     pub blocks: usize,
     pub skipped: usize,
+    /// File-local identifier occurrences (calls, imports, references).
+    #[serde(default)]
+    pub relations: usize,
 }
 
 /// CLI exit status for a completed query that returned no results.

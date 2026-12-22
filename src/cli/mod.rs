@@ -5,6 +5,8 @@
 pub mod build;
 pub mod clean;
 pub mod context;
+mod discovery;
+mod investigate;
 pub mod model;
 pub mod outline;
 pub mod search;
@@ -114,6 +116,14 @@ impl SearchOptions {
 #[derive(Subcommands)]
 #[usage(run)]
 enum Command {
+    /// Gather source excerpts and possible related definitions
+    Explore(investigate::Explore),
+    /// Find syntactic occurrences of a name (not resolved targets)
+    Refs(investigate::Refs),
+    /// Rank file paths without indexing
+    Files(discovery::Files),
+    /// Read a source block by file:line or file#name without indexing
+    Show(discovery::Show),
     /// Find code similar to an indexed block
     Similar(Similar),
     /// Build or update index

@@ -247,6 +247,120 @@ impl Candidates {
 /// A bare identifier may name a definition exactly. Look it up separately
 /// so no fuzzy shortlist can displace it. FTS narrows the rows; the name
 /// comparison is case-sensitive and excludes titles, filenames and mentions.
+/// Consider only local inline links already present in the scoped snapshot.
+/// Never open a path or URL from document content.
+fn linked_excerpt(
+    conn: &Connection,
+    hit: &SearchResult,
+    eligible: &Candidates,
+) -> Result<Option<SearchResult>> {
+    use std::path::Component;
+    use std::sync::LazyLock;
+    static INLINE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[[^\]\n]+\]\(([^\s()#]+)(?:#[^\s()]*)?\)").unwrap());
+    let Some(content) = &hit.content else {
+        return Ok(None);
+    };
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM blocks WHERE file=?1 ORDER BY start_line,id LIMIT 1")?;
+    'link: for capture in INLINE.captures_iter(content).take(8) {
+        let target = &capture[1];
+        if target.contains(':') {
+            continue;
+        }
+        let mut file = Path::new(&hit.file)
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_owned();
+        for component in Path::new(target).components() {
+            match component {
+                Component::Normal(part) => file.push(part),
+                Component::CurDir => {}
+                Component::ParentDir if file.pop() => {}
+                _ => continue 'link,
+            }
+        }
+        let Some(file) = file.to_str() else { continue };
+        if file != hit.file
+            && let Some(id) = stmt.query_row([file], |r| r.get(0)).optional()?
+            && eligible.contains(id)
+        {
+            return Ok(hydrate(conn, vec![(id, hit.score * 0.8)])?.pop());
+        }
+    }
+    Ok(None)
+}
+
+/// Follow one hop from independent seeds. Never imply a resolved binding:
+/// ambiguous names and calls unrelated to the query stay out of the expansion.
+pub(crate) fn expand(
+    index: &Index,
+    query: &str,
+    hits: &mut Vec<SearchResult>,
+    filters: &Filters,
+    scope: &Scope<'_>,
+) -> Result<()> {
+    let conn = index.catalog();
+    let eligible = Candidates::new(conn, filters, scope, None)?;
+    let terms = crate::tokenize::extract_terms(query);
+    let mut seen = HashSet::new();
+    let mut related = Vec::new();
+    let mut stmt=conn.prepare_cached("SELECT name FROM relations WHERE file=?1 AND kind IN ('call','import') AND start_line BETWEEN ?2 AND ?3 ORDER BY start_byte LIMIT 64")?;
+    for hit in hits.iter().take(4) {
+        if matches!(hit.block_type.as_str(), "section" | "text") {
+            if let Some(linked) = linked_excerpt(conn, hit, &eligible)? {
+                related.push(linked);
+            }
+            continue;
+        }
+        let names = stmt.query_map(
+            rusqlite::params![hit.file, hit.line as i64 - 1, hit.end_line as i64 - 1],
+            |row| row.get::<_, String>(0),
+        )?;
+        for name in names {
+            let name = name?;
+            if name.len() < 3 || !seen.insert(name.clone()) {
+                continue;
+            }
+            let defs = exact_definitions(conn, &name, 2, &eligible)?;
+            if let [(id, _)] = defs.as_slice() {
+                let mut candidates = hydrate(conn, vec![(*id, hit.score * 0.8)])?;
+                if let Some(def) = candidates.pop() {
+                    let matches = |s: &str| {
+                        crate::tokenize::extract_terms(s)
+                            .iter()
+                            .any(|term| terms.contains(term))
+                    };
+                    if matches(&name) || def.content.as_deref().is_some_and(matches) {
+                        related.push(def);
+                        break;
+                    }
+                }
+            }
+            if seen.len() >= 16 {
+                break;
+            }
+        }
+        if seen.len() >= 16 {
+            break;
+        }
+    }
+    for (i, def) in related.into_iter().enumerate() {
+        let at = (2 + i * 2).min(hits.len());
+        if let Some(pos) = hits
+            .iter()
+            .position(|h| h.file == def.file && h.line == def.line && h.name == def.name)
+        {
+            if pos <= at {
+                continue;
+            }
+            hits.remove(pos);
+        }
+        hits.insert(at, def);
+    }
+    Ok(())
+}
+
 fn exact_definitions(
     conn: &Connection,
     name: &str,
