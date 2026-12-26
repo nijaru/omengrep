@@ -121,7 +121,7 @@ Dimensions:    256
 Tree-sitter finds functions, classes, and other definitions. Passages cover text outside those definitions, including comments and declarations. When enabled, the vector channel is built from the same blocks as keyword search:
 
 1. **Embeddings** — static Model2Vec vectors ([potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), 256-d), stored as fp16 rows in a memory-mapped sidecar and searched with an exact parallel scan.
-2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero.
+2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero. For multiword queries, `og` also looks for English word forms in the index (for example, `execute` and `executable`). This works with `--no-semantic` and requires no index rebuild.
 3. **Trigram** — substring identifier matching (FTS5 trigram index over block names).
 
 A bare query that matches a function, method, or class name exactly (including case) returns that definition ahead of partial matches. For other results, reciprocal rank fusion combines the three channels and code-aware boosts reorder them. Everything runs locally on CPU; no server, no daemon.

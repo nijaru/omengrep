@@ -428,14 +428,24 @@ pub(crate) fn expand(
                 .any(|word| {
                     word.len() >= 3 && !crate::synonyms::is_filler(word) && terms.contains(word)
                 });
-            if rank >= 3 && !named {
-                continue;
+            if rank >= 3 {
+                if reverse.is_some() {
+                    break;
+                }
+                if !named {
+                    continue;
+                }
             }
             if let Some((caller, sites)) = unique_caller(conn, hit, &eligible, named)?
                 && !hits.iter().take(3).any(|h| same_block(h, &caller))
             {
-                reverse = Some((caller, sites));
-                break;
+                // Prefer a caller already found independently by the
+                // original query to a name-only edge from an earlier seed.
+                if hits.iter().take(8).any(|h| same_block(h, &caller)) {
+                    reverse = Some((caller, sites));
+                    break;
+                }
+                reverse.get_or_insert((caller, sites));
             }
         }
     }

@@ -1375,6 +1375,7 @@ dependencies = [
  "rayon",
  "regex",
  "rusqlite",
+ "rust-stemmers",
  "safetensors",
  "serde",
  "serde_json",
@@ -1810,6 +1811,12 @@ dependencies = [
  "smallvec",
  "sqlite-wasm-rs",
 ]
+
+[[package]]
+name = "rust-stemmers"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2d16936dc8f41e2a0790d07ee4fb88f08c0204e0071d56e728eed93afcd4d3f"
 
 [[package]]
 name = "rustix"

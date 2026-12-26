@@ -218,6 +218,46 @@ fn exact_definitions_win_across_roots_even_under_a_limit() {
 }
 
 #[test]
+fn exploration_prefers_a_caller_that_also_matched_the_query() {
+    let tmp = tempdir().unwrap();
+    let source = "fn first() { /* quasar rollover */ }\n\
+                  fn second() { /* quasar rollover */ }\n\
+                  fn third() { /* quasar rollover */ }\n\
+                  fn setup() { first(); }\n\
+                  fn commit() { second(); /* quasar */ }\n";
+    fs::write(tmp.path().join("lib.rs"), source).unwrap();
+    let hits = run(
+        tmp.path(),
+        &["explore", "quasar rollover", "--no-semantic", "-n", "3"],
+        0,
+    );
+    assert_eq!(hits[2]["name"], "commit");
+}
+
+#[test]
+fn related_word_forms_reach_the_implementation_without_prefix_matches() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let padding = "    work();\n".repeat(32);
+    let source = format!(
+        "fn run() {{\n{padding}    constrain_retries();\n{padding}}}\nfn unrelated() {{ constraint_table(); }}\n"
+    );
+    fs::write(root.join("lib.rs"), source).unwrap();
+    let query = "constraining throughput";
+    let hits = run(root, &[query, "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["name"], "run");
+    let excerpts = run(root, &["explore", query, "--no-semantic"], 0);
+    assert!(
+        excerpts[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("constrain_retries")
+    );
+    run(root, &["constraining", "--no-semantic"], 1);
+}
+
+#[test]
 fn adjacent_terms_surface_an_explanation_over_repeated_isolated_words() {
     let tmp = tempdir().unwrap();
     let mut source = String::from("fn recover() { /* preserve the journal cursor */ resume(); }\n");

@@ -100,7 +100,8 @@ pub(crate) fn search_with_signal(
     if definitions.len() == k {
         return Ok((hydrate(conn, definitions, |_| MatchTier::Exact)?, true));
     }
-    let terms = crate::synonyms::QueryTerms::new(query);
+    let mut terms = crate::synonyms::QueryTerms::new(query);
+    terms.expand_forms(conn)?;
     // A compound symbol can match every concept but fall outside the
     // first page of RRF results when it uses different vocabulary.
     let shortlist = k.max(if terms.is_task() { 64 } else { 32 });

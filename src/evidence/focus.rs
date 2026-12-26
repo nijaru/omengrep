@@ -1,7 +1,7 @@
 //! Locate the same source evidence for short previews and budgeted excerpts.
 use std::collections::HashMap;
 
-use crate::synonyms::{QueryTerms, singular};
+use crate::synonyms::{QueryTerms, singular, stem};
 use crate::tokenize;
 use crate::types::SearchResult;
 
@@ -11,6 +11,7 @@ pub(crate) struct Focus {
     phrase: String,
     words: HashMap<String, u64>,
     aliases: HashMap<String, u64>,
+    stems: HashMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,7 @@ impl Focus {
         let terms = QueryTerms::new(query);
         let mut words = HashMap::new();
         let mut aliases = HashMap::new();
+        let mut stems = HashMap::new();
         for term in tokenize::extract_terms(query) {
             if words.len() >= 64 {
                 break;
@@ -47,6 +49,11 @@ impl Focus {
                     aliases.entry(alias.clone()).or_insert(mask);
                 }
             }
+            if terms.is_task()
+                && let Some(root) = stem(&term)
+            {
+                stems.entry(root.into_owned()).or_insert(mask);
+            }
             if term.len() > 4 && term.is_ascii() {
                 for suffix in ["ly", "ed", "ing"] {
                     if let Some(base) = term.strip_suffix(suffix)
@@ -61,6 +68,7 @@ impl Focus {
             phrase,
             words,
             aliases,
+            stems,
         }
     }
 
@@ -126,7 +134,12 @@ impl Focus {
                 let base = singular(&term);
                 if let Some(mask) = self.words.get(base.as_ref().unwrap_or(&term)) {
                     signal.words |= mask;
-                } else if let Some(mask) = self.aliases.get(&term) {
+                } else if let Some(mask) = self.aliases.get(&term).or_else(|| {
+                    if self.stems.is_empty() {
+                        return None;
+                    }
+                    self.stems.get(stem(&term)?.as_ref())
+                }) {
                     signal.aliases |= mask;
                 }
             }

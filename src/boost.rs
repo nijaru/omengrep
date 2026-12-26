@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::tokenize;
 use crate::types::SearchResult;
@@ -30,6 +30,19 @@ pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonym
         .collect();
 
     let is_code_query = looks_like_code_query(query);
+    // Give each concept a single vote, regardless of how many forms or
+    // aliases match. A literal owns its spelling even if it is also an
+    // alias for another concept. QueryTerms bounds tasks at 24 words.
+    let mut concepts = HashMap::new();
+    let mut count = 0;
+    for forms in terms.forms().filter(|g| !crate::synonyms::is_filler(&g[0])) {
+        let bit = 1u32 << count;
+        concepts.insert(forms[0].as_str(), bit);
+        for alias in &forms[1..] {
+            concepts.entry(alias.as_str()).or_insert(bit);
+        }
+        count += 1;
+    }
     // In a task like "lock task directory", the leading action may
     // name the implementation. Don't reward arbitrary shared words.
     let action = query
@@ -96,14 +109,19 @@ pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonym
             && !query_set.is_empty()
             && let Some(content) = &r.content
         {
-            let content_lower = content.to_lowercase();
-            let matching = query_set
-                .iter()
-                .filter(|&&t| content_lower.contains(t))
-                .count();
-            if matching > 0 {
-                let ratio = matching as f64 / query_set.len() as f64;
-                boost *= 1.0 + ratio; // up to 2.0x at full match
+            if count >= 2 {
+                let matched = tokenize::extract_terms(content)
+                    .iter()
+                    .filter_map(|word| concepts.get(word.as_str()))
+                    .fold(0u32, |mask, bit| mask | bit);
+                boost *= 1.0 + matched.count_ones() as f64 / count as f64;
+            } else {
+                let content_lower = content.to_lowercase();
+                let matching = query_set
+                    .iter()
+                    .filter(|&&t| content_lower.contains(t))
+                    .count();
+                boost *= 1.0 + matching as f64 / query_set.len() as f64;
             }
         }
 

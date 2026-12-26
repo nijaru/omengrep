@@ -264,6 +264,43 @@ static SYNONYMS: &[(&str, &[&str])] = &[
     ("throttle", &["ratelimit", "limit", "backoff", "slow"]),
 ];
 
+/// Only conflate whole English word forms. A stem isn't a search
+/// prefix: "universe" and "university" can still collide, so keep the
+/// literal spelling and use these variants only for multiword queries.
+pub(crate) fn stem(word: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use rust_stemmers::{Algorithm, Stemmer};
+    static ENGLISH: std::sync::LazyLock<Stemmer> =
+        std::sync::LazyLock::new(|| Stemmer::create(Algorithm::English));
+    if !(4..=48).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let root = ENGLISH.stem(word);
+    (root.len() >= 4).then_some(root)
+}
+
+/// Reuse the vocabulary for inflections ("validating" -> "validate"
+/// -> "check"), without recursively expanding the resulting aliases.
+fn vocabulary(word: &str, task: bool) -> Option<(&'static str, &'static [&'static str])> {
+    use std::sync::LazyLock;
+    static ROOTS: LazyLock<std::collections::HashMap<String, usize>> = LazyLock::new(|| {
+        SYNONYMS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _))| Some((stem(key)?.into_owned(), i)))
+            .collect()
+    });
+    SYNONYMS
+        .iter()
+        .copied()
+        .find(|(key, _)| *key == word)
+        .or_else(|| {
+            if !task {
+                return None;
+            }
+            ROOTS.get(stem(word)?.as_ref()).map(|&i| SYNONYMS[i])
+        })
+}
+
 /// Keep the original spelling for FTS. Only multi-word queries get
 /// inflections; a bare identifier should retain its literal meaning.
 pub(crate) struct QueryTerms<'a> {
@@ -303,7 +340,10 @@ impl<'a> QueryTerms<'a> {
         let mut groups = Vec::new();
         for term in terms {
             let mut forms = vec![term.clone()];
-            if let Some((_, synonyms)) = SYNONYMS.iter().find(|(key, _)| *key == term) {
+            if let Some((key, synonyms)) = vocabulary(&term, task) {
+                if key != term {
+                    forms.push(key.to_owned());
+                }
                 forms.extend(synonyms.iter().map(|s| s.to_string()));
             }
             if task {
@@ -311,6 +351,8 @@ impl<'a> QueryTerms<'a> {
                 let related: &[&str] = match term.as_str() {
                     "vectors" | "vector" => &["embed", "embedding", "embeddings"],
                     "embedding" | "embeddings" => &["vector", "vectors", "embed"],
+                    "permission" | "permissions" => &["access", "privilege", "authorize"],
+                    "filesystem" | "filesystems" => &["fs", "path", "file"],
                     "missing" => &["pending"],
                     "cleanup" => &["gc", "prune"],
                     "combine" => &["merge", "fuse"],
@@ -333,6 +375,61 @@ impl<'a> QueryTerms<'a> {
             text,
             groups,
         }
+    }
+
+    /// Look up actual spellings in this generation, without materializing
+    /// a dictionary or changing the published FTS tokenizer. Only inspect
+    /// a bounded range and verify complete stems before adding a term.
+    pub(crate) fn expand_forms(&mut self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        if !self.is_task() {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.og_words
+             USING fts5vocab(main, block_fts, row)",
+        )?;
+        let mut lookup = conn.prepare_cached(
+            "SELECT term FROM temp.og_words WHERE term >= ?1 AND term < ?2 ORDER BY term LIMIT 32",
+        )?;
+        let mut seen: std::collections::HashSet<_> = self
+            .text
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        for group in &mut self.groups {
+            let word = &group[0];
+            if is_filler(word) {
+                continue;
+            }
+            let Some(root) = stem(word) else {
+                continue;
+            };
+            // Snowball changes a terminal y to i (retry, retries).
+            let prefix = root.strip_suffix('i').unwrap_or(&root);
+            if prefix.len() < 4 {
+                continue;
+            }
+            // '{' sorts just after the lowercase ASCII alphabet.
+            let upper = format!("{prefix}{{");
+            let mut rows = lookup.query([prefix, &upper])?;
+            let root = root.into_owned();
+            let mut added = 0;
+            while let Some(row) = rows.next()? {
+                let variant: &str = row.get_ref(0)?.as_str()?;
+                if seen.contains(variant) || stem(variant).as_deref() != Some(root.as_str()) {
+                    continue;
+                }
+                self.text.push(' ');
+                self.text.push_str(variant);
+                seen.insert(variant.to_owned());
+                group.push(variant.to_owned());
+                added += 1;
+                if added == 6 {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn is_task(&self) -> bool {
@@ -413,6 +510,14 @@ mod tests {
             assert!(words.contains(&term));
         }
         assert!(!words.contains(&"statu") && !words.contains(&"clas"));
+    }
+
+    #[test]
+    fn inflections_reuse_vocabulary_only_for_tasks() {
+        assert!(QueryTerms::new("validating invoices").covers_name("check_invoice"));
+        for identifier in ["validating", "permissions", "filesystem"] {
+            assert_eq!(expand_query(identifier), identifier);
+        }
     }
 
     #[test]
