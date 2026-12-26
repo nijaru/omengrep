@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::index::{self, FIRST_SEARCH_BUDGET, Index};
-use crate::model;
+use crate::model::QueryModels;
 use crate::retrieve;
 use crate::scan::{self, Fingerprint, MAX_FILE_SIZE, SourceFile, WalkOptions};
 use crate::scope::Scope;
@@ -18,7 +18,7 @@ pub(crate) fn search(
     file: Option<&Path>,
     query: &str,
     k: usize,
-    semantic: bool,
+    models: Option<&QueryModels>,
     filters: &Filters,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
     let (root, name) = match file {
@@ -50,14 +50,14 @@ pub(crate) fn search(
         },
         source,
     };
-    search_files(root, vec![file], query, k, semantic, filters)
+    search_files(root, vec![file], query, k, models, filters)
 }
 
 pub(crate) fn directory(
     root: &Path,
     query: &str,
     k: usize,
-    semantic: bool,
+    models: Option<&QueryModels>,
     filters: &Filters,
     walk: WalkOptions,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
@@ -66,7 +66,7 @@ pub(crate) fn directory(
         .load()?
         .changed;
     files.retain(|f| filters.matches_file(Path::new(&f.path)));
-    search_files(root.to_owned(), files, query, k, semantic, filters)
+    search_files(root.to_owned(), files, query, k, models, filters)
 }
 
 fn search_files(
@@ -74,7 +74,7 @@ fn search_files(
     files: Vec<SourceFile>,
     query: &str,
     k: usize,
-    semantic: bool,
+    models: Option<&QueryModels>,
     filters: &Filters,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
     if files.iter().all(|f| f.source.trim().is_empty()) || k == 0 || query.trim().is_empty() {
@@ -88,16 +88,16 @@ fn search_files(
         scratch.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let dir = scratch.tempdir()?;
-    let model = semantic.then(model::default_embedder).transpose()?;
+    let model = models.map(QueryModels::load).transpose()?;
     let changes = scan::Changes {
         changed: files,
         removed: Vec::new(),
         unchanged: 0,
     };
-    index::publish(&root, dir.path(), None, changes, model.as_deref(), true)?;
-    let index = Index::open_at(&root, dir.path())?.with_query_model(model)?;
+    index::publish(&root, dir.path(), None, changes, model, true)?;
+    let index = Index::open_at(&root, dir.path())?.with_models(models);
     let (hits, lexical) =
-        retrieve::search_with_signal(&index, query, k, semantic, filters, &Scope::All)?;
+        retrieve::search_with_signal(&index, query, k, models.is_some(), filters, &Scope::All)?;
     Ok((root, hits, lexical))
 }
 

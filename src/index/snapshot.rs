@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::catalog;
 use crate::manifest::Manifest;
-use crate::model::{self, Embedder};
+use crate::model::{Embedder, QueryModels};
 use crate::vectors::{SIMILARITY_FLOOR, VectorStore};
 
 use crate::index::{
@@ -22,7 +22,7 @@ pub struct Index {
     manifest: Manifest,
     conn: Connection,
     vectors: Option<VectorStore>,
-    query_model: Option<Box<dyn Embedder>>,
+    models: QueryModels,
 }
 
 impl Index {
@@ -107,7 +107,7 @@ impl Index {
             manifest,
             conn,
             vectors,
-            query_model: None,
+            models: QueryModels::default(),
         })
     }
 
@@ -132,38 +132,26 @@ impl Index {
         self.vectors.is_none() || self.model_matches(model)
     }
 
-    pub(super) fn model_for_update(&self) -> Result<Box<dyn Embedder>> {
+    pub(super) fn model_for_update<'a>(&self, models: &'a QueryModels) -> Result<&'a dyn Embedder> {
         if self.vectors.is_none() {
-            return model::default_embedder();
+            return models.load();
         }
-        self.load_pinned_model()
+        self.load_pinned_model(models)
     }
 
-    /// Keep the model just used by a build for the subsequent query.
-    pub(super) fn with_query_model(mut self, model: Option<Box<dyn Embedder>>) -> Result<Self> {
-        if let Some(model) = &model {
-            self.check_model(model.as_ref())?;
+    pub(super) fn with_models(mut self, models: Option<&QueryModels>) -> Self {
+        if let Some(models) = models {
+            self.models = models.clone();
         }
-        self.query_model = model;
-        Ok(self)
+        self
     }
 
     fn model_matches(&self, model: &dyn Embedder) -> bool {
         self.manifest.model_id == model.id() && self.manifest.dims == model.dims()
     }
 
-    fn check_model(&self, model: &dyn Embedder) -> Result<()> {
-        anyhow::ensure!(
-            self.model_matches(model),
-            "index model mismatch — run 'og build --force'"
-        );
-        Ok(())
-    }
-
-    fn load_pinned_model(&self) -> Result<Box<dyn Embedder>> {
-        let model = model::embedder_for(&self.manifest.model_id)?;
-        self.check_model(model.as_ref())?;
-        Ok(model)
+    fn load_pinned_model<'a>(&self, models: &'a QueryModels) -> Result<&'a dyn Embedder> {
+        models.pinned(&self.manifest.model_id, self.manifest.dims)
     }
 
     pub(crate) fn rank_vectors(
@@ -180,13 +168,7 @@ impl Index {
         let Some(vectors) = self.vectors.as_ref().filter(|store| !store.is_empty()) else {
             return Ok(Vec::new());
         };
-        let loaded;
-        let model = if let Some(model) = &self.query_model {
-            model
-        } else {
-            loaded = self.load_pinned_model()?;
-            &loaded
-        };
+        let model = self.load_pinned_model(&self.models)?;
         let embedding = model
             .embed(&[query])?
             .pop()
@@ -213,7 +195,7 @@ impl Index {
                 [id],
                 |row| row.get(0),
             )?;
-            if terms_agree(model.as_ref(), query, &content)? {
+            if terms_agree(model, query, &content)? {
                 hits.truncate(1);
                 return Ok(hits);
             }
@@ -301,13 +283,27 @@ mod tests {
     }
 
     #[test]
+    fn shared_weights_still_require_matching_identity_and_dimensions() -> Result<()> {
+        let models = crate::model::QueryModels::from_model(Box::new(TestModel));
+        let sibling = models.clone();
+        let model = models.load()?;
+        let pinned = sibling.pinned(model.id(), model.dims())?;
+        assert!(std::ptr::eq(model, pinned));
+        assert!(sibling.pinned("other-weights", model.dims()).is_err());
+        assert!(sibling.pinned(model.id(), model.dims() + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn only_confirm_a_near_miss_when_no_eligible_block_qualifies() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         std::fs::write(root.join("a.txt"), "lodging expenses")?;
         std::fs::write(root.join("b.txt"), "strong")?;
         crate::index::build(root, &TestModel, true)?;
-        let index = Index::open(root)?.with_query_model(Some(Box::new(TestModel)))?;
+        let index = Index::open(root)?.with_models(Some(&crate::model::QueryModels::from_model(
+            Box::new(TestModel),
+        )));
         let id: i64 =
             index
                 .conn

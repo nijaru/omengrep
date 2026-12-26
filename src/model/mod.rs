@@ -3,6 +3,8 @@
 
 pub mod potion;
 
+use std::sync::{Arc, OnceLock};
+
 use anyhow::Result;
 
 /// A text embedding model.
@@ -22,24 +24,47 @@ pub trait Embedder: Send + Sync {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 }
 
-/// Construct the embedder named by a manifest model_id. Identity pins the
-/// weights: a cached model whose hash differs from the manifest errors
-/// (rebuild required), never silently re-embeds into the old space.
-pub(crate) fn embedder_for(model_id: &str) -> Result<Box<dyn Embedder>> {
-    if model_id == DeterministicEmbedder::ID {
-        return Ok(Box::new(DeterministicEmbedder::default()));
+/// One lazy weight table per search invocation, shared across snapshots.
+/// Each snapshot still checks its own pinned identity and dimensions.
+#[derive(Clone, Default)]
+pub(crate) struct QueryModels {
+    default: Arc<OnceLock<Box<dyn Embedder>>>,
+    deterministic: DeterministicEmbedder,
+}
+
+impl QueryModels {
+    pub(crate) fn load(&self) -> Result<&dyn Embedder> {
+        if let Some(model) = self.default.get() {
+            return Ok(model.as_ref());
+        }
+        let model = default_embedder()?;
+        Ok(self.default.get_or_init(|| model).as_ref())
     }
-    if model_id.starts_with(potion::DEFAULT_REPO) {
-        let p = potion::PotionEmbedder::load_default()?;
+
+    pub(crate) fn pinned(&self, id: &str, dims: usize) -> Result<&dyn Embedder> {
+        let model: &dyn Embedder = if id == DeterministicEmbedder::ID {
+            &self.deterministic
+        } else {
+            anyhow::ensure!(
+                self.default.get().is_some() || id.starts_with(potion::DEFAULT_REPO),
+                "unknown model id: {id}"
+            );
+            self.load()?
+        };
         anyhow::ensure!(
-            p.id() == model_id,
-            "cached model identity {} != manifest {} — weights changed, rebuild required",
-            p.id(),
-            model_id
+            model.id() == id && model.dims() == dims,
+            "index model mismatch — run 'og build --force'"
         );
-        return Ok(Box::new(p));
+        Ok(model)
     }
-    anyhow::bail!("unknown model id: {model_id}")
+
+    #[cfg(test)]
+    pub(crate) fn from_model(model: Box<dyn Embedder>) -> Self {
+        Self {
+            default: Arc::new(OnceLock::from(model)),
+            ..Self::default()
+        }
+    }
 }
 
 /// Load the default static code model. Never substitute a test model
@@ -50,6 +75,7 @@ pub(crate) fn default_embedder() -> Result<Box<dyn Embedder>> {
 
 /// Hash-based test embedder. Same text in, same unit vector out, so
 /// tests exercise the vector channel offline. It has no semantic signal.
+#[derive(Clone)]
 pub struct DeterministicEmbedder {
     dims: usize,
 }

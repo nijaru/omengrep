@@ -25,7 +25,7 @@ use rayon::prelude::*;
 
 use crate::catalog;
 use crate::manifest::{MANIFEST_VERSION, Manifest};
-use crate::model::Embedder;
+use crate::model::{Embedder, QueryModels};
 use crate::scan;
 use crate::types::{IndexStats, block_text};
 use crate::vectors::VectorWriter;
@@ -235,7 +235,11 @@ fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
 /// its parent. Refuse oversized requests before taking the writer lock
 /// or loading the model. An empty directory needs neither an index nor a
 /// model.
-pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result<Option<Index>> {
+pub(crate) fn open_on_demand(
+    root: &Path,
+    quiet: bool,
+    models: Option<&QueryModels>,
+) -> Result<Option<Index>> {
     validate_index_root_encoding(root)?;
     anyhow::ensure!(
         root.is_dir(),
@@ -273,14 +277,14 @@ pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result
     if cache::entry(&og_dir.join(CURRENT_FILE))?.is_some() {
         drop(changes);
         drop(lock);
-        return open_for_search_at(root, og_dir, quiet, semantic).map(Some);
+        return open_for_search_at(root, og_dir, quiet, models).map(Some);
     }
     if !quiet {
         eprintln!("Building index for {} (first search)", root.display());
     }
-    let model = semantic.then(crate::model::default_embedder).transpose()?;
-    publish(root, og_dir, None, changes, model.as_deref(), quiet)?;
-    Ok(Some(Index::open_at(root, og_dir)?.with_query_model(model)?))
+    let model = models.map(QueryModels::load).transpose()?;
+    publish(root, og_dir, None, changes, model, quiet)?;
+    Ok(Some(Index::open_at(root, og_dir)?.with_models(models)))
 }
 
 /// Apply changes against their base while the caller holds the writer lock.
@@ -462,25 +466,29 @@ fn publish(
 /// reusable only if its generation is still current and we did not wait
 /// behind a competing writer.
 pub fn open_fresh(index_root: &Path, quiet: bool) -> Result<Index> {
-    open_for_search(&build_root(index_root)?, quiet, false)
+    open_for_search(&build_root(index_root)?, quiet, None)
 }
 
-pub(crate) fn open_for_search(index_root: &Path, quiet: bool, semantic: bool) -> Result<Index> {
-    open_for_search_at(index_root, &cache::for_root(index_root)?, quiet, semantic)
+pub(crate) fn open_for_search(
+    index_root: &Path,
+    quiet: bool,
+    models: Option<&QueryModels>,
+) -> Result<Index> {
+    open_for_search_at(index_root, &cache::for_root(index_root)?, quiet, models)
 }
 
 fn open_for_search_at(
     index_root: &Path,
     og_dir: &Path,
     quiet: bool,
-    semantic: bool,
+    models: Option<&QueryModels>,
 ) -> Result<Index> {
     let idx = Index::open_at(index_root, og_dir)?;
     let changes = source_plan(index_root, Some(&idx))?.load()?;
-    if changes.is_empty() && !needs_vectors(&idx, semantic) {
-        return Ok(idx);
+    if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
+        return Ok(idx.with_models(models));
     }
-    refresh(index_root, og_dir, idx, changes, quiet, semantic)
+    refresh(index_root, og_dir, idx, changes, quiet, models)
 }
 
 fn needs_vectors(index: &Index, semantic: bool) -> bool {
@@ -493,7 +501,7 @@ fn refresh(
     mut idx: Index,
     mut changes: scan::Changes,
     quiet: bool,
-    semantic: bool,
+    models: Option<&QueryModels>,
 ) -> Result<Index> {
     let lock = open_writer_lock(index_root, og_dir)?;
     let waited = match lock.try_lock() {
@@ -512,23 +520,18 @@ fn refresh(
     {
         idx = Index::open_at(index_root, og_dir)?;
         changes = source_plan(index_root, Some(&idx))?.load()?;
-        if changes.is_empty() && !needs_vectors(&idx, semantic) {
-            return Ok(idx);
+        if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
+            return Ok(idx.with_models(models));
         }
     }
-    let model = semantic.then(|| idx.model_for_update()).transpose()?;
-    publish(
-        index_root,
-        og_dir,
-        Some(idx),
-        changes,
-        model.as_deref(),
-        quiet,
-    )?;
+    let model = models
+        .map(|models| idx.model_for_update(models))
+        .transpose()?;
+    publish(index_root, og_dir, Some(idx), changes, model, quiet)?;
     if !quiet {
         eprintln!("Index updated");
     }
-    Index::open_at(index_root, og_dir)?.with_query_model(model)
+    Ok(Index::open_at(index_root, og_dir)?.with_models(models))
 }
 
 /// A missing or malformed pointer is rebuildable; propagate filesystem I/O errors.
@@ -702,7 +705,7 @@ mod tests {
         let current = Index::open(root).unwrap();
         assert_ne!(original.generation_dir(), current.generation_dir());
         let cache = crate::index::cache_dir(root).unwrap();
-        let refreshed = refresh(root, &cache, original, pending, true, false).unwrap();
+        let refreshed = refresh(root, &cache, original, pending, true, None).unwrap();
         assert_eq!(refreshed.generation_dir(), current.generation_dir());
         let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
         assert_eq!(hits[0].name, "published_later");

@@ -10,6 +10,7 @@ use regex::Regex;
 pub use crate::scan::WalkOptions;
 
 use crate::index;
+use crate::model::QueryModels;
 use crate::retrieve;
 use crate::scope::Scope;
 use crate::types::{FileRef, SearchResult};
@@ -31,6 +32,9 @@ pub fn search_paths(
     }
     let mut seen = HashSet::new();
     let multiple = paths.len() > 1;
+    let models = semantic.then(QueryModels::default);
+    // Keep one open snapshot for sibling paths, not one file handle per argument.
+    let mut snapshot = None;
     let mut results = Vec::new();
     let mut lexical = false;
     for path in paths {
@@ -43,14 +47,24 @@ pub fn search_paths(
         if !seen.insert(path.clone()) {
             continue;
         }
-        let (root, hits, matched) = if (walk.hidden || walk.no_ignore) && path != Path::new("-") {
+        let (root, hits, matched) = if path == Path::new("-") {
+            index::oneshot::search(None, query, limit, models.as_ref(), filters)?
+        } else if walk.hidden || walk.no_ignore {
             if path.is_file() {
-                index::oneshot::search(Some(&path), query, limit, semantic, filters)?
+                index::oneshot::search(Some(&path), query, limit, models.as_ref(), filters)?
             } else {
-                index::oneshot::directory(&path, query, limit, semantic, filters, walk)?
+                index::oneshot::directory(&path, query, limit, models.as_ref(), filters, walk)?
             }
         } else {
-            search_resolved(query, path, limit, semantic, quiet, filters)?
+            search_resolved(
+                query,
+                path,
+                limit,
+                models.as_ref(),
+                quiet,
+                filters,
+                &mut snapshot,
+            )?
         };
         lexical |= matched;
         // Keep sibling blocks in a file but don't return it again for overlapping scopes.
@@ -76,56 +90,43 @@ pub fn search_paths(
     Ok((results, lexical))
 }
 
-/// Search the nearest index, or search stdin (`-`) and unindexed files
-/// in isolation. Apply scope and filters before ranking and limiting.
-pub fn run_search(
-    query: &str,
-    path: &Path,
-    num_results: usize,
-    with_semantic: bool,
-    quiet: bool,
-    filters: &Filters,
-) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
-    let path = if path.as_os_str() == "-" {
-        path.to_owned()
-    } else {
-        path.canonicalize()
-            .with_context(|| format!("opening search path {}", path.display()))?
-    };
-    search_resolved(query, path, num_results, with_semantic, quiet, filters)
-}
-
 fn search_resolved(
     query: &str,
     start: PathBuf,
     num_results: usize,
-    with_semantic: bool,
+    models: Option<&QueryModels>,
     quiet: bool,
     filters: &Filters,
+    snapshot: &mut Option<index::Index>,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
-    if start.as_os_str() == "-" {
-        return index::oneshot::search(None, query, num_results, with_semantic, filters);
-    }
     if num_results == 0 || query.trim().is_empty() {
         return Ok((start, Vec::new(), false));
     }
-    let (index_root, idx) = if let Some(root) = index::find_index_root(&start)? {
-        (root, index::open_for_search(root, quiet, with_semantic)?)
+    let index_root = if let Some(root) = index::find_index_root(&start)? {
+        if snapshot
+            .as_ref()
+            .is_none_or(|idx| Path::new(&idx.manifest().root) != root)
+        {
+            *snapshot = Some(index::open_for_search(root, quiet, models)?);
+        }
+        root
     } else if start.is_file() {
-        return index::oneshot::search(Some(&start), query, num_results, with_semantic, filters);
+        return index::oneshot::search(Some(&start), query, num_results, models, filters);
     } else if auto_build_enabled() {
-        let Some(index) = index::open_on_demand(&start, quiet, with_semantic)? else {
+        let Some(index) = index::open_on_demand(&start, quiet, models)? else {
             return Ok((start, Vec::new(), false));
         };
-        (start.as_path(), index)
+        *snapshot = Some(index);
+        start.as_path()
     } else {
         anyhow::bail!(
             "No index found. Automatic indexing is disabled; run 'og build <directory>'."
         );
     };
     let scope = Scope::within(index_root, &start)?;
+    let idx = snapshot.as_ref().expect("selected index");
     let (hits, lexical) =
-        retrieve::search_with_signal(&idx, query, num_results, with_semantic, filters, &scope)?;
+        retrieve::search_with_signal(idx, query, num_results, models.is_some(), filters, &scope)?;
     Ok((index_root.to_path_buf(), hits, lexical))
 }
 
@@ -164,7 +165,8 @@ pub fn run_similar(
     let scope = scope_path
         .as_deref()
         .map_or(Ok(Scope::All), |path| Scope::within(index_root, path))?;
-    let idx = index::open_for_search(index_root, quiet, with_semantic)?;
+    let models = with_semantic.then(QueryModels::default);
+    let idx = index::open_for_search(index_root, quiet, models.as_ref())?;
     let rel = abs
         .strip_prefix(index_root)?
         .to_str()

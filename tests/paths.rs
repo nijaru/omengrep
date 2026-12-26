@@ -41,6 +41,33 @@ fn paths_share_one_limit_without_collapsing_matching_basenames() {
 }
 
 #[test]
+fn sibling_paths_refresh_together_after_edits_deletes_and_ignore_changes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let project = root.join("project");
+    for path in ["a", "b"] {
+        fs::create_dir_all(project.join(path)).unwrap();
+        fs::write(project.join(path).join("old.txt"), "needle").unwrap();
+    }
+    assert_eq!(search(root, &["project"]).len(), 2);
+    fs::remove_file(project.join("a/old.txt")).unwrap();
+    fs::write(project.join("a/new.txt"), "needle").unwrap();
+    fs::write(project.join("b/old.txt"), "updated needle").unwrap();
+    fs::write(project.join("b/ignored.txt"), "needle").unwrap();
+    fs::write(project.join(".ignore"), "b/ignored.txt\n").unwrap();
+    let paths = ["project/a", "project/b"];
+    let hits = search(root, &paths);
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .any(|h| h["file"].as_str().unwrap().ends_with("new.txt"))
+    );
+    assert!(hits.iter().any(|h| h["content"] == "updated needle"));
+    fs::remove_file(project.join(".ignore")).unwrap();
+    assert_eq!(search(root, &paths).len(), 3);
+}
+
+#[test]
 fn walk_overrides_are_temporary_and_globs_compose() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
