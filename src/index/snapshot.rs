@@ -12,8 +12,8 @@ use crate::model::{self, Embedder};
 use crate::vectors::{SIMILARITY_FLOOR, VectorStore};
 
 use crate::index::{
-    CATALOG_FILE, CURRENT_FILE, GENERATIONS_DIR, INDEX_DIR, MANIFEST_FILE, VECTORS_FILE,
-    source_plan, valid_generation_name, validate_index_root_encoding,
+    CATALOG_FILE, CURRENT_FILE, GENERATIONS_DIR, MANIFEST_FILE, VECTORS_FILE, build_root, cache,
+    source_plan, valid_generation_name,
 };
 
 pub struct Index {
@@ -27,9 +27,14 @@ pub struct Index {
 
 impl Index {
     pub fn open(root: &Path) -> Result<Self> {
-        validate_index_root_encoding(root)?;
-        let og_dir = root.join(INDEX_DIR);
+        let root = build_root(root)?;
+        Self::open_at(&root, &cache::for_root(&root)?)
+    }
+
+    pub(super) fn open_at(root: &Path, og_dir: &Path) -> Result<Self> {
         let pointer = og_dir.join(CURRENT_FILE);
+        cache::check_file(&pointer)?;
+        cache::check_dir(&og_dir.join(GENERATIONS_DIR))?;
         let open_current = |current: &str| {
             let name = current.trim();
             anyhow::ensure!(
@@ -53,8 +58,18 @@ impl Index {
         opened
     }
 
+    /// Open the supplied snapshot directly, including private one-shot
+    /// snapshots without an enclosing cache or CURRENT pointer.
     pub(super) fn open_generation(root: &Path, dir: &Path) -> Result<Self> {
+        cache::check_dir(dir)?;
+        for file in [MANIFEST_FILE, CATALOG_FILE, VECTORS_FILE] {
+            cache::check_file(&dir.join(file))?;
+        }
         let manifest = Manifest::read(&dir.join(MANIFEST_FILE))?;
+        anyhow::ensure!(
+            Path::new(&manifest.root) == root,
+            "index belongs to a different root"
+        );
         anyhow::ensure!(
             manifest.schema_version == catalog::SCHEMA_VERSION,
             "index schema {} unsupported — run 'og build' to rebuild",

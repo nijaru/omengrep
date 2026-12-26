@@ -177,7 +177,10 @@ fn staging_leftovers_are_cleaned_on_next_build() {
     build(root);
 
     // Simulate an interrupted build: leftover .staging directory.
-    let staging = root.join(".og").join("generations").join(".staging");
+    let staging = index::cache_dir(root)
+        .unwrap()
+        .join("generations")
+        .join(".staging");
     std::fs::create_dir_all(&staging).unwrap();
     write(&staging.join("garbage.txt"), "interrupted");
 
@@ -382,7 +385,7 @@ fn mismatched_pending_vectors_are_rebuilt_in_a_new_generation() {
 }
 
 fn index_dir_generation(root: &Path) -> String {
-    std::fs::read_to_string(root.join(".og").join("CURRENT"))
+    std::fs::read_to_string(index::cache_dir(root).unwrap().join("CURRENT"))
         .unwrap()
         .trim()
         .to_string()

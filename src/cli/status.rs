@@ -16,12 +16,14 @@ pub fn run(path: &Path) -> Result<()> {
         return Ok(());
     };
 
+    println!("Index root:    {}", root.display());
+    println!("Cache:         {}", index::cache_dir(root)?.display());
+
     // Open the full index (catalog + sidecar, not just the manifest):
     // a corrupt catalog must be reported as corrupt, not as healthy.
     let idx = match Index::open(root) {
         Ok(i) => i,
         Err(e) => {
-            println!("Index root:    {}", root.display());
             println!("Status:       corrupt ({e:#})");
             println!("Recovery:     og build --force <root>");
             std::process::exit(EXIT_ERROR);
@@ -39,7 +41,6 @@ pub fn run(path: &Path) -> Result<()> {
         .map(human_size)
         .unwrap_or_else(|| "?".into());
 
-    println!("Index root:    {}", root.display());
     println!("Generation:   {} ({})", gen_name, size);
     match &freshness {
         Ok(true) => println!("Status:       stale (search refreshes it, or run: og build)"),

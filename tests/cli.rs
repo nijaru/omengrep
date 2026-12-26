@@ -14,8 +14,20 @@ fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
 
+thread_local! {
+    static CACHE: TempDir = TempDir::new().unwrap();
+}
+
+fn cache_dir(tmp: &TempDir) -> PathBuf {
+    let root = tmp.path().canonicalize().unwrap();
+    let key = blake3::hash(root.as_os_str().as_encoded_bytes());
+    CACHE.with(|cache| cache.path().join(key.to_hex().as_str()))
+}
+
 fn og() -> Command {
-    Command::cargo_bin("og").unwrap()
+    let mut cmd = Command::cargo_bin("og").unwrap();
+    CACHE.with(|cache| cmd.env("OG_CACHE_DIR", cache.path()));
+    cmd
 }
 
 fn json_files(stdout: &[u8]) -> Vec<String> {
@@ -62,9 +74,9 @@ fn run_json(args: &[&str]) -> (Output, serde_json::Value) {
 #[test]
 fn build_creates_generation_layout() {
     let tmp = build_fixture_index();
-    // v0.0.3 asserted .og/manifest.json; 0.0.4 publishes generations.
-    let current = std::fs::read_to_string(tmp.path().join(".og/CURRENT")).unwrap();
-    let gen_dir = tmp.path().join(".og/generations").join(current.trim());
+    assert!(!tmp.path().join(".og").exists());
+    let current = std::fs::read_to_string(cache_dir(&tmp).join("CURRENT")).unwrap();
+    let gen_dir = cache_dir(&tmp).join("generations").join(current.trim());
     assert!(gen_dir.join("manifest.json").exists(), "manifest missing");
     assert!(gen_dir.join("catalog.sqlite").exists(), "catalog missing");
     assert!(gen_dir.join("vectors-000.bin").exists(), "sidecar missing");
@@ -99,14 +111,14 @@ fn status_reports_stale_after_change() {
 #[test]
 fn clean_removes_index() {
     let tmp = build_fixture_index();
-    assert!(tmp.path().join(".og").exists());
+    assert!(cache_dir(&tmp).exists());
 
     og().args(["clean", tmp.path().to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("Removed"));
 
-    let entries = std::fs::read_dir(tmp.path().join(".og"))
+    let entries = std::fs::read_dir(cache_dir(&tmp))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
@@ -116,21 +128,21 @@ fn clean_removes_index() {
 #[test]
 fn clean_preserves_unrelated_index_directory_files() {
     let tmp = build_fixture_index();
-    let note = tmp.path().join(".og/note.txt");
-    let legacy = tmp.path().join(".og/vectors.omen");
+    let note = cache_dir(&tmp).join("note.txt");
+    let legacy = cache_dir(&tmp).join("vectors.omen");
     std::fs::write(&note, "keep me").unwrap();
     std::fs::write(&legacy, "legacy index").unwrap();
     og().current_dir(tmp.path())
         .args(["clean", "typo"])
         .assert()
         .code(2);
-    assert!(tmp.path().join(".og/CURRENT").exists());
+    assert!(cache_dir(&tmp).join("CURRENT").exists());
     og().current_dir(tmp.path())
         .args(["clean", "-q"])
         .assert()
         .success()
         .stdout("");
-    assert!(!tmp.path().join(".og/CURRENT").exists());
+    assert!(!cache_dir(&tmp).join("CURRENT").exists());
     assert!(!legacy.exists());
     assert_eq!(std::fs::read_to_string(note).unwrap(), "keep me");
 }
@@ -141,7 +153,7 @@ fn index_writes_do_not_follow_index_symlinks() {
     let tmp = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
     let keep = outside.path().join("keep");
-    let index_dir = tmp.path().join(".og");
+    let index_dir = cache_dir(&tmp);
     std::fs::write(&keep, "preserve").unwrap();
     std::fs::write(tmp.path().join("source.rs"), "fn run() {}").unwrap();
     std::os::unix::fs::symlink(outside.path(), &index_dir).unwrap();
@@ -166,7 +178,7 @@ fn index_writes_do_not_follow_index_symlinks() {
 #[test]
 fn build_force_rebuilds() {
     let tmp = build_fixture_index();
-    let before = std::fs::read_to_string(tmp.path().join(".og/CURRENT")).unwrap();
+    let before = std::fs::read_to_string(cache_dir(&tmp).join("CURRENT")).unwrap();
 
     og().args([
         "build",
@@ -178,7 +190,7 @@ fn build_force_rebuilds() {
     .assert()
     .success();
 
-    let after = std::fs::read_to_string(tmp.path().join(".og/CURRENT")).unwrap();
+    let after = std::fs::read_to_string(cache_dir(&tmp).join("CURRENT")).unwrap();
     // Same content + model + schema => same generation name republished.
     assert_eq!(before.trim(), after.trim());
 }
@@ -259,6 +271,7 @@ fn concurrent_forced_builds_serialize() {
     let tmp = build_fixture_index();
     let run = || {
         std::process::Command::new(assert_cmd::cargo::cargo_bin("og"))
+            .env("OG_CACHE_DIR", CACHE.with(|cache| cache.path().to_owned()))
             .args(["build", "--force", "--deterministic", "-q"])
             .arg(tmp.path())
             .spawn()
@@ -313,7 +326,7 @@ fn no_index_exits_2_when_auto_build_is_disabled() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("Automatic indexing is disabled"));
-    assert!(!tmp.path().join(".og").exists());
+    assert!(!cache_dir(&tmp).exists());
 }
 
 #[test]
@@ -324,10 +337,9 @@ fn cold_file_search_does_not_index_the_parent() {
 
     og().env_remove("OG_AUTO_BUILD")
         .args(["-q", "--no-semantic", "main", file.to_str().unwrap()])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("fn main"));
+        .assert().success().stdout(predicate::str::contains("fn main"));
     assert!(!tmp.path().join(".og").exists());
+    assert!(!cache_dir(&tmp).exists());
 }
 
 #[test]
@@ -348,7 +360,7 @@ fn large_cold_search_refuses_before_writing_an_index_or_fetching_the_model() {
         .code(2)
         .stderr(predicate::str::contains("more than 32 MiB"))
         .stderr(predicate::str::contains("Downloading embedding model").not());
-    assert!(!tmp.path().join(".og").exists());
+    assert!(!cache_dir(&tmp).exists());
     assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
 }
 
@@ -435,7 +447,7 @@ fn cold_empty_directory_is_no_match_without_an_index() {
         .code(1)
         .stdout("[]\n")
         .stderr("");
-    assert!(!tmp.path().join(".og").exists());
+    assert!(!cache_dir(&tmp).exists());
 }
 
 // --- search ---
@@ -1169,7 +1181,7 @@ fn corrupt_catalog_incremental_build_recovers() {
     .success();
 
     // Corrupt the published catalog: raw garbage bytes in place.
-    let og_dir = tmp.path().join(".og");
+    let og_dir = cache_dir(&tmp);
     let cur = std::fs::read_to_string(og_dir.join("CURRENT")).unwrap();
     std::fs::write(
         og_dir
@@ -1209,7 +1221,7 @@ fn corrupt_catalog_status_reports_corrupt_not_healthy() {
     ])
     .assert()
     .success();
-    let og_dir = tmp.path().join(".og");
+    let og_dir = cache_dir(&tmp);
     let cur = std::fs::read_to_string(og_dir.join("CURRENT")).unwrap();
     std::fs::write(
         og_dir
@@ -1240,7 +1252,7 @@ fn missing_catalog_is_not_created_by_search_and_force_build_recovers() {
     ])
     .assert()
     .success();
-    let og_dir = tmp.path().join(".og");
+    let og_dir = cache_dir(&tmp);
     let cur = std::fs::read_to_string(og_dir.join("CURRENT")).unwrap();
     let catalog = og_dir
         .join("generations")

@@ -3,7 +3,7 @@
 //!
 //! Layout:
 //! ```text
-//! .og/
+//! <cache>/<root hash>/
 //! ├── LOCK                     # stable writer lock, retained by clean
 //! ├── CURRENT                  # pointer file: generation dir name
 //! └── generations/
@@ -13,6 +13,7 @@
 //!         └── manifest.json
 //! ```
 
+mod cache;
 pub(crate) mod oneshot;
 mod snapshot;
 
@@ -31,7 +32,6 @@ use crate::vectors::VectorWriter;
 
 pub use crate::index::snapshot::Index;
 
-const INDEX_DIR: &str = ".og";
 const GENERATIONS_DIR: &str = "generations";
 const CURRENT_FILE: &str = "CURRENT";
 const CATALOG_FILE: &str = "catalog.sqlite";
@@ -52,60 +52,51 @@ fn valid_generation_name(name: &str) -> bool {
     name.starts_with("g-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Use only a real directory for mutable index data. A symlink may point
-/// outside the project; builds and clean must not mutate that target.
-fn ensure_index_dir(path: &Path) -> Result<()> {
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            anyhow::ensure!(
-                std::fs::symlink_metadata(path)?.file_type().is_dir(),
-                "index path is not a real directory: {}",
-                path.display()
-            );
-            Ok(())
-        }
-        Err(e) => Err(e).with_context(|| format!("creating index directory {}", path.display())),
-    }
+/// Cache location for a directory, without creating it.
+pub fn cache_dir(root: &Path) -> Result<PathBuf> {
+    cache::for_root(&build_root(root)?)
 }
 
-fn open_writer_lock(og_dir: &Path) -> Result<std::fs::File> {
-    ensure_index_dir(og_dir)?;
+fn open_writer_lock(root: &Path, og_dir: &Path) -> Result<std::fs::File> {
+    cache::prepare(root, og_dir)?;
+    let lock = og_dir.join("LOCK");
+    cache::check_file(&lock)?;
     Ok(std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(og_dir.join("LOCK"))?)
+        .open(lock)?)
 }
 
-fn lock_writer(og_dir: &Path) -> Result<std::fs::File> {
-    let file = open_writer_lock(og_dir)?;
+fn lock_writer(root: &Path, og_dir: &Path) -> Result<std::fs::File> {
+    let file = open_writer_lock(root, og_dir)?;
     file.lock().context("locking index for writing")?;
     Ok(file)
 }
 
-/// Clean a local index (including a legacy or interrupted build), or the
-/// nearest published ancestor. `start` is an already resolved directory.
+/// Clean the nearest published index, or a local interrupted build.
+/// A retained LOCK alone must not shadow an enclosing index.
 pub fn clean_nearest(start: &Path) -> Result<Option<PathBuf>> {
-    let local = start.join(INDEX_DIR);
-    let og_dir = match std::fs::symlink_metadata(&local) {
-        Ok(_) => local,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let Some(root) = find_index_root(start)? else {
-                return Ok(None);
-            };
-            root.join(INDEX_DIR)
-        }
-        Err(e) => return Err(e).with_context(|| format!("checking {}", local.display())),
+    let start = build_root(start)?;
+    let local = cache::for_root(&start)?;
+    let root = if cache::entry(&local.join(GENERATIONS_DIR))?.is_some()
+        || cache::entry(&local.join("CURRENT.tmp"))?.is_some()
+    {
+        start.as_path()
+    } else if let Some(root) = find_index_root(&start)? {
+        root
+    } else {
+        return Ok(None);
     };
-    clean(&og_dir)?;
+    let og_dir = cache::for_root(root)?;
+    clean(root, &og_dir)?;
     Ok(Some(og_dir))
 }
 
 /// Keep the lock inode so concurrent writers keep locking the same file.
-fn clean(og_dir: &Path) -> Result<()> {
-    let _lock = lock_writer(og_dir)?;
+fn clean(root: &Path, og_dir: &Path) -> Result<()> {
+    let _lock = lock_writer(root, og_dir)?;
     // Unpublish first so new readers don't try to open the files we remove.
     match std::fs::remove_file(og_dir.join(CURRENT_FILE)) {
         Ok(()) => {}
@@ -133,14 +124,8 @@ fn clean(og_dir: &Path) -> Result<()> {
 /// Find the nearest published index enclosing an already resolved path.
 pub fn find_index_root(start: &Path) -> Result<Option<&Path>> {
     for dir in start.ancestors() {
-        match dir.join(INDEX_DIR).join(CURRENT_FILE).try_exists() {
-            Ok(true) => return Ok(Some(dir)),
-            Ok(false) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {}
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("checking for an index at {}", dir.display()));
-            }
+        if cache::entry(&cache::for_root(dir)?.join(CURRENT_FILE))?.is_some() {
+            return Ok(Some(dir));
         }
     }
     Ok(None)
@@ -210,8 +195,9 @@ fn build_at(
             "embedding model must have a name and nonzero dimensions"
         );
     }
-    let og_dir = root.join(INDEX_DIR);
-    let _lock = lock_writer(&og_dir)?;
+    let og_dir = cache::for_root(root)?;
+    let _lock = lock_writer(root, &og_dir)?;
+    cache::check_dir(&og_dir.join(GENERATIONS_DIR))?;
     let previous = current_generation(&og_dir)?;
     let base = if mode == Incremental::Auto {
         previous.as_ref().and_then(|name| {
@@ -225,7 +211,7 @@ fn build_at(
         None
     };
     // A malformed pointer still means a rebuild, not a first build.
-    if !quiet && og_dir.join(CURRENT_FILE).try_exists()? && base.is_none() {
+    if !quiet && cache::entry(&og_dir.join(CURRENT_FILE))?.is_some() && base.is_none() {
         if mode == Incremental::Force {
             eprintln!("Rebuilding (forced)");
         } else {
@@ -234,7 +220,7 @@ fn build_at(
     }
 
     let changes = source_plan(root, base.as_ref())?.load()?;
-    publish(root, base, changes, embedder, quiet)
+    publish(root, &og_dir, base, changes, embedder, quiet)
 }
 
 fn source_plan(root: &Path, base: Option<&Index>) -> Result<scan::Plan> {
@@ -263,6 +249,26 @@ pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result
         root.display()
     );
 
+    open_first(root, &cache::for_root(root)?, quiet, semantic)
+}
+
+/// Use a fresh directory in the caller's temporary workspace, never the
+/// durable cache. Keep both directories alive until the snapshot is dropped.
+pub fn open_ephemeral(
+    root: &Path,
+    cache_dir: &Path,
+    quiet: bool,
+    semantic: bool,
+) -> Result<Option<Index>> {
+    let root = build_root(root)?;
+    anyhow::ensure!(
+        !cache_dir.try_exists()?,
+        "temporary cache must be a new directory"
+    );
+    open_first(&root, cache_dir, quiet, semantic)
+}
+
+fn open_first(root: &Path, og_dir: &Path, quiet: bool, semantic: bool) -> Result<Option<Index>> {
     let changes = scan::plan(root, Default::default(), Some(FIRST_SEARCH_BUDGET))
         .with_context(|| {
             format!(
@@ -279,34 +285,33 @@ pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result
         return Ok(None);
     }
 
-    let og_dir = root.join(INDEX_DIR);
-    let lock = lock_writer(&og_dir)?;
+    let lock = lock_writer(root, og_dir)?;
     // Another process may have initialized this root during the scan.
     // Reuse its generation and pinned model, not our default model.
-    if og_dir.join(CURRENT_FILE).try_exists()? {
+    if cache::entry(&og_dir.join(CURRENT_FILE))?.is_some() {
         drop(changes);
         drop(lock);
-        return open_for_search(root, quiet, semantic).map(Some);
+        return open_for_search_at(root, og_dir, quiet, semantic).map(Some);
     }
     if !quiet {
         eprintln!("Building index for {} (first search)", root.display());
     }
     let model = semantic.then(crate::model::default_embedder).transpose()?;
-    publish(root, None, changes, model.as_deref(), quiet)?;
-    Ok(Some(Index::open(root)?.with_query_model(model)?))
+    publish(root, og_dir, None, changes, model.as_deref(), quiet)?;
+    Ok(Some(Index::open_at(root, og_dir)?.with_query_model(model)?))
 }
 
 /// Apply changes against their base while the caller holds the writer lock.
 fn publish(
     root: &Path,
+    og_dir: &Path,
     base: Option<Index>,
     changes: scan::Changes,
     embedder: Option<&dyn Embedder>,
     quiet: bool,
 ) -> Result<IndexStats> {
-    let og_dir = root.join(INDEX_DIR);
     let generations = og_dir.join(GENERATIONS_DIR);
-    ensure_index_dir(&generations)?;
+    cache::ensure_dir(&generations)?;
     let staging = generations.join(".staging");
     match std::fs::symlink_metadata(&staging) {
         Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(&staging)?,
@@ -475,16 +480,25 @@ fn publish(
 /// reusable only if its generation is still current and we did not wait
 /// behind a competing writer.
 pub fn open_fresh(index_root: &Path, quiet: bool) -> Result<Index> {
-    open_for_search(index_root, quiet, false)
+    open_for_search(&build_root(index_root)?, quiet, false)
 }
 
 pub(crate) fn open_for_search(index_root: &Path, quiet: bool, semantic: bool) -> Result<Index> {
-    let idx = Index::open(index_root)?;
+    open_for_search_at(index_root, &cache::for_root(index_root)?, quiet, semantic)
+}
+
+fn open_for_search_at(
+    index_root: &Path,
+    og_dir: &Path,
+    quiet: bool,
+    semantic: bool,
+) -> Result<Index> {
+    let idx = Index::open_at(index_root, og_dir)?;
     let changes = source_plan(index_root, Some(&idx))?.load()?;
     if changes.is_empty() && !needs_vectors(&idx, semantic) {
         return Ok(idx);
     }
-    refresh(index_root, idx, changes, quiet, semantic)
+    refresh(index_root, og_dir, idx, changes, quiet, semantic)
 }
 
 fn needs_vectors(index: &Index, semantic: bool) -> bool {
@@ -493,13 +507,13 @@ fn needs_vectors(index: &Index, semantic: bool) -> bool {
 
 fn refresh(
     index_root: &Path,
+    og_dir: &Path,
     mut idx: Index,
     mut changes: scan::Changes,
     quiet: bool,
     semantic: bool,
 ) -> Result<Index> {
-    let og_dir = index_root.join(INDEX_DIR);
-    let lock = open_writer_lock(&og_dir)?;
+    let lock = open_writer_lock(index_root, og_dir)?;
     let waited = match lock.try_lock() {
         Ok(()) => false,
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -509,28 +523,38 @@ fn refresh(
         Err(e) => return Err(e).context("locking index for refresh"),
     };
     if waited
-        || current_generation(&og_dir)?
+        || current_generation(og_dir)?
             .as_deref()
             .map(std::ffi::OsStr::new)
             != idx.generation_dir().file_name()
     {
-        idx = Index::open(index_root)?;
+        idx = Index::open_at(index_root, og_dir)?;
         changes = source_plan(index_root, Some(&idx))?.load()?;
         if changes.is_empty() && !needs_vectors(&idx, semantic) {
             return Ok(idx);
         }
     }
     let model = semantic.then(|| idx.model_for_update()).transpose()?;
-    publish(index_root, Some(idx), changes, model.as_deref(), quiet)?;
+    publish(
+        index_root,
+        og_dir,
+        Some(idx),
+        changes,
+        model.as_deref(),
+        quiet,
+    )?;
     if !quiet {
         eprintln!("Index updated");
     }
-    Index::open(index_root)?.with_query_model(model)
+    Index::open_at(index_root, og_dir)?.with_query_model(model)
 }
 
 /// A missing or malformed pointer is rebuildable; propagate filesystem I/O errors.
 fn current_generation(og_dir: &Path) -> Result<Option<String>> {
     let pointer = og_dir.join(CURRENT_FILE);
+    if !cache::entry(&pointer)?.is_some_and(|kind| kind.is_file()) {
+        return Ok(None);
+    }
     match std::fs::read_to_string(&pointer) {
         Ok(value) => Ok(valid_generation_name(value.trim()).then(|| value.trim().to_owned())),
         Err(e)
@@ -680,7 +704,7 @@ mod tests {
     #[test]
     fn refresh_discards_plan_when_another_writer_publishes() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = &dir.path().canonicalize().unwrap();
         let model = DeterministicEmbedder::default();
         let file = root.join("sample.rs");
         std::fs::write(&file, "fn original() {}\n").unwrap();
@@ -695,7 +719,8 @@ mod tests {
         build(root, &model, true).unwrap();
         let current = Index::open(root).unwrap();
         assert_ne!(original.generation_dir(), current.generation_dir());
-        let refreshed = refresh(root, original, pending, true, false).unwrap();
+        let cache = crate::index::cache_dir(root).unwrap();
+        let refreshed = refresh(root, &cache, original, pending, true, false).unwrap();
         assert_eq!(refreshed.generation_dir(), current.generation_dir());
         let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
         assert_eq!(hits[0].name, "published_later");
