@@ -2,7 +2,6 @@
 //! These are retrieval hints, never resolved symbol bindings.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
@@ -14,157 +13,9 @@ use crate::scope::Scope;
 use crate::search::Filters;
 use crate::types::{MatchTier, SearchResult};
 
-/// Gap passages can start with imports or unrelated module-level text.
-/// Only the trailing run of comment lines describes the next declaration.
-fn trailing_comment<'a>(file: &str, text: &'a str) -> Option<&'a str> {
-    let text = text.trim();
-    if let Some(body) = text.strip_suffix("*/") {
-        let start = body.rfind("/*")?;
-        let block = &text[start..];
-        return (!block.starts_with("/*!")
-            && !block[2..].contains("/*")
-            && text[..start].rsplit('\n').next()?.trim().is_empty())
-        .then_some(block);
-    }
-    let hash = matches!(
-        Path::new(file).extension().and_then(|s| s.to_str()),
-        Some("py" | "rb" | "sh" | "bash" | "pl" | "r" | "R")
-    );
-    let mut start = text.len();
-    for line in text.split_inclusive('\n').rev() {
-        let trimmed = line.trim_start();
-        let comment = if hash {
-            trimmed.starts_with('#') && !trimmed.starts_with("#!")
-        } else {
-            trimmed.starts_with("//") && !trimmed.starts_with("//!")
-        };
-        if !comment {
-            break;
-        }
-        start -= line.len();
-    }
-    (start < text.len()).then(|| &text[start..])
-}
-
-/// A standalone comment passage can be the only literal match. Keep its
-/// citation and use the next slot for the declaration immediately below
-/// it. Never combine bytes from separate passages or bypass filters.
-pub(super) fn pair_documentation(
-    conn: &Connection,
-    hits: &mut Vec<SearchResult>,
-    limit: usize,
-    eligible: &Candidates,
-) -> Result<()> {
-    for (pos, doc) in hits.iter().take(3.min(limit.saturating_sub(1))).enumerate() {
-        if doc.tier != MatchTier::Lexical
-            || doc.block_type != "file"
-            || doc
-                .content
-                .as_deref()
-                .is_none_or(|s| trailing_comment(&doc.file, s) != Some(s.trim()))
-        {
-            continue;
-        }
-        let id = conn
-            .query_row(
-                "SELECT id FROM blocks WHERE file=?1 AND start_line=?2
-            AND block_type IN ('function','method','class') AND name!='anonymous'
-            ORDER BY start_byte LIMIT 1",
-                rusqlite::params![doc.file, doc.end_line as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = id.filter(|id| eligible.contains(*id))
-            && let Some(def) = hydrate(conn, vec![(id, doc.score)], |_| MatchTier::Lexical)?.pop()
-        {
-            promote(hits, def, pos + 1);
-            hits.truncate(limit);
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Consider only local inline links already present in the scoped snapshot.
-/// Never open a path or URL from document content.
-fn linked_excerpt(
-    conn: &Connection,
-    hit: &SearchResult,
-    terms: &[String],
-    eligible: &Candidates,
-) -> Result<Option<SearchResult>> {
-    use std::path::Component;
-    use std::sync::LazyLock;
-    static INLINE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[[^\]\n]+\]\(([^\s()#]*)(?:#([^\s()]*))?\)").unwrap()
-    });
-    let Some(content) = &hit.content else {
-        return Ok(None);
-    };
-    let mut stmt =
-        conn.prepare_cached("SELECT id, name, content, start_byte FROM blocks WHERE file=?1 ORDER BY start_byte LIMIT 256")?;
-    'link: for capture in INLINE.captures_iter(content).take(8) {
-        let target = &capture[1];
-        if target.contains(':') {
-            continue;
-        }
-        let mut file = Path::new(&hit.file)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_owned();
-        if target.is_empty() {
-            file = Path::new(&hit.file).to_owned();
-        }
-        for component in Path::new(target).components() {
-            match component {
-                Component::Normal(part) => file.push(part),
-                Component::CurDir => {}
-                Component::ParentDir if file.pop() => {}
-                _ => continue 'link,
-            }
-        }
-        let Some(file) = file.to_str() else { continue };
-        let fragment = capture
-            .get(2)
-            .map(|m| m.as_str().to_lowercase())
-            .filter(|s| !s.is_empty());
-        if file == hit.file && fragment.is_none() {
-            continue;
-        }
-        let mut rows = stmt.query([file])?;
-        let mut best = None;
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            if !eligible.contains(id)
-                || (file == hit.file && hit.start_byte == Some(row.get::<_, i64>(3)? as usize))
-            {
-                continue;
-            }
-            let name: String = row.get(1)?;
-            let anchor = fragment.as_ref().is_some_and(|f| {
-                let slug: String = name
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
-                    .collect();
-                slug.replace(' ', "-") == *f
-            });
-            let content: String = row.get(2)?;
-            let relevance = crate::tokenize::extract_terms(&content)
-                .iter()
-                .filter(|t| terms.contains(t))
-                .count();
-            let key = (anchor, relevance);
-            if best.is_none_or(|(prev, _)| key > prev) {
-                best = Some((key, id));
-            }
-        }
-        if let Some((_, id)) = best {
-            return Ok(hydrate(conn, vec![(id, hit.score * 0.8)], |_| MatchTier::Lexical)?.pop());
-        }
-    }
-    Ok(None)
-}
+mod docs;
+pub(super) use docs::pair_documentation;
+use docs::trailing_comment;
 
 /// Prefer a single declaration in the calling file; otherwise require
 /// uniqueness across the scope. Neither is a resolved binding.
@@ -283,6 +134,7 @@ fn unique_caller(
 pub(crate) fn expand(
     index: &Index,
     query: &str,
+    focus: &crate::evidence::Focus,
     hits: &mut Vec<SearchResult>,
     filters: &Filters,
     scope: &Scope<'_>,
@@ -302,11 +154,14 @@ pub(crate) fn expand(
         .filter(|h| h.tier != MatchTier::Semantic)
         .take(4)
     {
-        if matches!(hit.block_type.as_str(), "section" | "text") {
-            if let Some(linked) = linked_excerpt(conn, hit, &terms, &eligible)? {
+        if matches!(hit.block_type.as_str(), "section" | "text" | "file") {
+            if let Some(linked) = docs::lead(conn, hit, focus, &terms, &eligible)? {
                 related.push(linked);
             }
-            continue;
+            // Source gaps can also contain actual imports and calls.
+            if hit.block_type != "file" {
+                continue;
+            }
         }
         let Some(start) = hit.start_byte else {
             continue;

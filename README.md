@@ -90,7 +90,14 @@ og refs open_for_search src --json
 
 When a leading search result is a standalone comment, `og` can return the declaration immediately below it as a separate result. Both count toward the result limit and respect filters.
 
-`explore` prioritizes exact definitions, then lexical and related evidence, then semantic-only hits. Within each tier it interleaves paths and optional additional queries. It can follow one hop from leading lexical matches to a call or import target by name (calls prefer a unique definition in the same file; otherwise the name must be unique in scope), or to a local Markdown link target, preferring a matching heading fragment and then query terms. For multiword queries, it can also show a unique local caller. If there are no local calls, it can follow a helper whose name matches a query term to a single caller across files, provided the definition is unique in scope. Repeated calls in one function share an excerpt when they fit. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. Each `--also` query selects its own excerpt, so two queries can show different parts of one definition. JSON ranges refer to the returned excerpts, not entire definitions.
+`explore` prioritizes exact definitions, then lexical and related evidence, then semantic-only hits. Within each tier it interleaves paths and queries. It can follow one hop from a leading lexical match:
+
+- **Calls and imports:** Calls prefer a unique definition in the same file. Otherwise the name must be unique in scope.
+- **Callers:** For multiword queries, `explore` can show a unique local caller. If there are no local calls, a helper whose name matches a query term can lead to a single caller across files, provided its definition is unique in scope. Repeated calls in one function share an excerpt when they fit.
+- **API references:** A guide or standalone comment can point to an implementation through an inline call like `store.flush()` or a Rustdoc, Sphinx, or JSDoc link. The final name must identify one definition in scope.
+- **Markdown links:** Local links prefer a matching heading fragment, then query terms. `og` never fetches URLs.
+
+Name matches are leads, not verified bindings. `explore` favors distinct files and drops overlapping excerpts. Each `--also` query selects its own excerpt, so two queries can show different parts of one definition. JSON ranges refer to the returned excerpts, not entire definitions.
 
 `--budget` estimates source tokens at four characters each, excluding metadata. Oversized first lines are clipped around the match. Use `-n` to limit excerpts and `--no-semantic` to avoid the model. `refs` reports syntax-based observations by exact name with 1-based lines and byte columns. Coverage varies by language; it cannot prove caller identity or absence.
 

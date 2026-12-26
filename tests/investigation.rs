@@ -561,6 +561,74 @@ fn refs_follow_working_tree_and_respect_file_scope() {
 }
 
 #[test]
+fn explore_follows_a_nearby_documented_api_not_an_unrelated_example() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs/guide.md"),
+        "# Maintenance\nCall `setup()` first.\nFor hibernation use `engine.persist(state)`.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("engine.rs"),
+        "fn setup() {}\nfn persist() { flush(); }\nfn flush() {}\n",
+    )
+    .unwrap();
+    let args = ["explore", "hibernation", "--no-semantic"];
+    let hits = run(root, &args, 0);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["file"], "docs/guide.md");
+    assert_eq!(hits[1]["name"], "persist");
+    assert_eq!(hits[1]["line"], 2);
+    assert_eq!(hits[1]["content"], "fn persist() { flush(); }");
+    let scoped = run(
+        root,
+        &["explore", "hibernation", "docs", "--no-semantic"],
+        0,
+    );
+    assert_eq!(scoped.as_array().unwrap().len(), 1);
+    let plain = run(root, &["hibernation", "--no-semantic"], 0);
+    assert_eq!(plain.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn documented_names_require_an_unambiguous_definition_and_explicit_reference() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("engine.rs"), "fn persist() {}\n").unwrap();
+    let args = ["explore", "hibernation", "--no-semantic"];
+    let guide = root.join("guide.md");
+    for reference in [
+        "`persist`",
+        "[see `persist()`](https://example.org/)",
+        "[`persist`](../outside.md)",
+    ] {
+        fs::write(&guide, format!("For hibernation use {reference}.")).unwrap();
+        assert_eq!(
+            run(root, &args, 0).as_array().unwrap().len(),
+            1,
+            "{reference}"
+        );
+    }
+    for reference in [":func:`~engine.persist`", "{@link engine.persist}"] {
+        fs::write(&guide, format!("For hibernation use {reference}.")).unwrap();
+        assert_eq!(run(root, &args, 0)[1]["name"], "persist");
+    }
+    fs::remove_file(guide).unwrap();
+    fs::write(
+        root.join("usage.rs"),
+        "/// For hibernation use [`Engine::persist`].\nfn begin() {}\n",
+    )
+    .unwrap();
+    let hits = run(root, &args, 0);
+    assert_eq!(hits[1]["name"], "begin");
+    assert_eq!(hits[2]["name"], "persist");
+    fs::write(root.join("other.rs"), "fn persist() {}").unwrap();
+    assert_eq!(run(root, &args, 0).as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn inline_links_stay_in_scope() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -102,7 +102,7 @@ pub fn explore(
                 &scope,
             )?;
             let caller = if lexical {
-                retrieve::expand(&idx, query, &mut hits, &filters, &scope)?
+                retrieve::expand(&idx, query, focus, &mut hits, &filters, &scope)?
             } else {
                 None
             };
