@@ -25,11 +25,17 @@ mod focus;
 use crate::types::SearchResult;
 pub(crate) use focus::Focus;
 
+/// Inclusive first and last call offsets in the original block.
+#[derive(Clone, Copy)]
+pub(crate) struct CallSites {
+    pub first: usize,
+    pub last: usize,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Anchor<'a> {
     Query(&'a Focus),
-    /// Byte offset in the original block, not the enclosing file.
-    Call(usize),
+    Call(CallSites),
 }
 
 /// Maximum number of lines in one snippet window.
@@ -105,8 +111,21 @@ pub(crate) fn select_limited(
         let lines: Vec<_> = content.lines().collect();
 
         let locate = |width| match focus {
-            Anchor::Query(query) => query.anchor(&lines, result, width),
-            Anchor::Call(offset) => content[..offset].bytes().filter(|&b| b == b'\n').count(),
+            Anchor::Query(query) => {
+                let line = query.anchor(&lines, result, width);
+                (line, line)
+            }
+            Anchor::Call(sites) => {
+                let first = content[..sites.first]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                let span = content[sites.first..sites.last]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                (first, first + span)
+            }
         };
         let anchor = locate(if token_budget == 0 { 1 } else { 5 });
         let min_lines = if token_budget == 0 {
@@ -135,7 +154,9 @@ pub(crate) fn select_limited(
                 let cap = remaining.saturating_mul(4);
                 let pos = match focus {
                     Anchor::Query(query) => query.first_match(line),
-                    Anchor::Call(offset) => content[..offset].rsplit('\n').next().unwrap().len(),
+                    Anchor::Call(sites) => {
+                        content[..sites.first].rsplit('\n').next().unwrap().len()
+                    }
                 };
                 let skip = line[..pos]
                     .chars()
@@ -170,13 +191,28 @@ fn estimate_tokens(text: &str) -> usize {
 /// content-line indices.
 fn window_range(
     lines: &[&str],
-    anchor: usize,
+    anchor: (usize, usize),
     char_budget: usize,
     min_lines: usize,
 ) -> (usize, usize) {
-    let anchor = anchor.min(lines.len() - 1);
-    let (mut start, mut end) = (anchor, anchor);
-    let mut chars = lines[anchor].chars().count();
+    let mut start = anchor.0.min(lines.len() - 1);
+    let mut end = start;
+    let mut chars = lines[start].chars().count();
+    let separator =
+        |i: usize| lines[i + 1].as_ptr() as usize - lines[i].as_ptr() as usize - lines[i].len();
+    // Include the intervening logic when the calls fit together. Otherwise
+    // keep the first site visible, even for a one-line budget.
+    let last = anchor.1.min(lines.len() - 1);
+    if last > start && last - start < MAX_SNIPPET_LINES {
+        let span = chars
+            + (start..last)
+                .map(|i| separator(i) + lines[i + 1].chars().count())
+                .sum::<usize>();
+        if span <= char_budget {
+            end = last;
+            chars = span;
+        }
+    }
     loop {
         let count = end - start + 1;
         if count >= MAX_SNIPPET_LINES || (start == 0 && end + 1 == lines.len()) {
@@ -190,17 +226,10 @@ fn window_range(
         if !below && !above {
             break;
         }
-        let grow_down = below && (!above || (end - start) % 2 == 0);
+        let grow_down = below && (!above || (end - start).is_multiple_of(2));
         let next = if grow_down { end + 1 } else { start - 1 };
         // Count the original separator (LF or CRLF) in the source budget.
-        let (left, right) = if grow_down {
-            (end, next)
-        } else {
-            (next, start)
-        };
-        let separator =
-            lines[right].as_ptr() as usize - lines[left].as_ptr() as usize - lines[left].len();
-        let added = separator + lines[next].chars().count();
+        let added = separator(if grow_down { end } else { next }) + lines[next].chars().count();
         if count >= min_lines && chars + added > char_budget {
             break;
         }

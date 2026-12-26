@@ -117,8 +117,8 @@ pub fn explore(
                     .entry(abs)
                     .or_insert_with(|| (root.clone(), relative));
                 let anchor = match caller {
-                    Some((position, offset)) if rank == position => {
-                        crate::evidence::Anchor::Call(offset)
+                    Some((position, sites)) if rank == position => {
+                        crate::evidence::Anchor::Call(sites)
                     }
                     _ => crate::evidence::Anchor::Query(focus),
                 };

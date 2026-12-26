@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::evidence::CallSites;
 use crate::index::Index;
 use crate::retrieve::{Candidates, exact_definitions, hydrate};
 use crate::scope::Scope;
@@ -191,69 +192,93 @@ fn call_target(
     })
 }
 
-/// A helper may match the question better than the operation that uses it.
-/// Follow a local name backwards only when both ends are unambiguous.
-/// Stop at busy helpers rather than scanning an unbounded call list.
-fn local_caller(
+/// Prefer a unique local caller. When there are no local calls, only
+/// follow a query-relevant name with one definition across the scope.
+fn unique_caller(
     conn: &Connection,
     hit: &SearchResult,
     eligible: &Candidates,
-) -> Result<Option<(SearchResult, usize)>> {
+    allow_cross_file: bool,
+) -> Result<Option<(SearchResult, CallSites)>> {
     if !matches!(hit.block_type.as_str(), "method" | "function")
         || hit.name == "anonymous"
         || call_target(conn, Some(&hit.file), &hit.name, eligible)?.is_none()
     {
         return Ok(None);
     }
-    let mut calls = conn.prepare_cached(
-        "SELECT start_byte FROM relations WHERE file=?1 AND kind='call' AND name=?2
+    let mut local = conn.prepare_cached(
+        "SELECT file, start_byte FROM relations WHERE file=?1 AND kind='call' AND name=?2
          ORDER BY start_byte LIMIT 9",
     )?;
-    let offsets = calls
-        .query_map([&hit.file, &hit.name], |row| row.get::<_, i64>(0))?
+    let site = |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+    let mut calls = local
+        .query_map([&hit.file, &hit.name], site)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if offsets.is_empty() || offsets.len() > 8 {
+    if calls.is_empty()
+        && allow_cross_file
+        && call_target(conn, None, &hit.name, eligible)?.is_some()
+    {
+        // Bound the name-index lookup even if some calls fall outside scope.
+        let mut global = conn.prepare_cached(
+            "SELECT file, start_byte FROM relations WHERE name=?1 AND kind='call' LIMIT 9",
+        )?;
+        calls = global
+            .query_map([&hit.name], site)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    }
+    if calls.is_empty() || calls.len() > 8 {
         return Ok(None);
     }
-    // Nested definitions overlap. Use the innermost enclosing function,
-    // retaining the first call site if it calls the helper more than once.
+    // Nested definitions overlap. Use the innermost enclosing function.
     let mut enclosing = conn.prepare_cached(
         "SELECT id, ?2 - start_byte FROM blocks WHERE file=?1 AND block_type IN ('function','method')
          AND start_byte <= ?2 AND start_byte + length(CAST(content AS BLOB)) > ?2
          ORDER BY start_byte DESC LIMIT 1",
     )?;
     let mut caller = None;
-    for offset in offsets {
-        let Some(site) = enclosing
-            .query_row(rusqlite::params![hit.file, offset], |row| {
+    for (file, offset) in calls {
+        let Some((id, byte)) = enclosing
+            .query_row(rusqlite::params![file, offset], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize))
             })
             .optional()?
         else {
             continue;
         };
-        if caller.get_or_insert(site).0 != site.0 {
+        if !eligible.contains(id) {
+            continue;
+        }
+        let (owner, sites) = caller.get_or_insert((
+            id,
+            CallSites {
+                first: byte,
+                last: byte,
+            },
+        ));
+        if *owner != id {
             return Ok(None);
         }
+        sites.first = sites.first.min(byte);
+        sites.last = sites.last.max(byte);
     }
-    let Some((id, offset)) = caller.filter(|(id, _)| eligible.contains(*id)) else {
+    let Some((id, sites)) = caller else {
         return Ok(None);
     };
     Ok(
         hydrate(conn, vec![(id, hit.score * 0.8)], |_| MatchTier::Lexical)?
             .pop()
             .filter(|hit| {
-                hit.content
-                    .as_ref()
-                    .is_some_and(|text| text.is_char_boundary(offset))
+                hit.content.as_ref().is_some_and(|text| {
+                    text.is_char_boundary(sites.first) && text.is_char_boundary(sites.last)
+                })
             })
-            .map(|hit| (hit, offset)),
+            .map(|hit| (hit, sites)),
     )
 }
 
 /// Gather leads across all seeds before spending the bounded lookup
 /// budget. A long preamble of setup calls must not starve later seeds.
-/// If we insert a caller, return its rank and block-relative call byte
+/// If we insert a caller, return its rank and block-relative call sites
 /// so the excerpt shows the actual reason for following this edge.
 pub(crate) fn expand(
     index: &Index,
@@ -261,7 +286,7 @@ pub(crate) fn expand(
     hits: &mut Vec<SearchResult>,
     filters: &Filters,
     scope: &Scope<'_>,
-) -> Result<Option<(usize, usize)>> {
+) -> Result<Option<(usize, CallSites)>> {
     let conn = index.catalog();
     let eligible = Candidates::new(conn, filters, scope, None)?;
     let terms = crate::tokenize::extract_terms(query);
@@ -390,15 +415,26 @@ pub(crate) fn expand(
     }
     let mut reverse = None;
     if vocabulary.is_task() {
-        for hit in hits
+        for (rank, hit) in hits
             .iter()
             .filter(|hit| hit.tier != MatchTier::Semantic)
-            .take(3)
+            .take(8)
+            .enumerate()
         {
-            if let Some((caller, offset)) = local_caller(conn, hit, &eligible)?
+            // For deeper or cross-file leads require a literal name
+            // component, not just a broad alias such as "get".
+            let named = crate::tokenize::extract_terms(&hit.name)
+                .iter()
+                .any(|word| {
+                    word.len() >= 3 && !crate::synonyms::is_filler(word) && terms.contains(word)
+                });
+            if rank >= 3 && !named {
+                continue;
+            }
+            if let Some((caller, sites)) = unique_caller(conn, hit, &eligible, named)?
                 && !hits.iter().take(3).any(|h| same_block(h, &caller))
             {
-                reverse = Some((caller, offset));
+                reverse = Some((caller, sites));
                 break;
             }
         }
@@ -409,10 +445,10 @@ pub(crate) fn expand(
             at += 2;
         }
     }
-    if let Some((caller, offset)) = reverse {
+    if let Some((caller, sites)) = reverse {
         let at = at.min(hits.len());
         if promote(hits, caller, at) {
-            return Ok(Some((at, offset)));
+            return Ok(Some((at, sites)));
         }
     }
     Ok(None)

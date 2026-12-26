@@ -240,8 +240,9 @@ fn exploration_shows_the_unique_local_caller_at_the_call_site() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let padding = "    work();\r\n".repeat(60);
+    let between = "    step();\r\n".repeat(18);
     let source = format!(
-        "fn helper() {{ /* quasar rollover */ }}\r\nfn drive() {{\r\n{padding}    log(\"λ\"); helper();\r\n{padding}}}\r\n"
+        "fn helper() {{ /* quasar rollover */ }}\r\nfn drive() {{\r\n{padding}    log(\"λ\"); helper();\r\n{between}    helper();\r\n{padding}}}\r\n"
     );
     let file = root.join("lib.rs");
     fs::write(&file, &source).unwrap();
@@ -250,13 +251,99 @@ fn exploration_shows_the_unique_local_caller_at_the_call_site() {
     let hits = run(root, &args, 0);
     assert_eq!(hits.as_array().unwrap().len(), 2);
     assert_eq!(hits[1]["name"], "drive");
-    assert!(hits[1]["content"].as_str().unwrap().contains("helper();"));
-    assert!(hits[1]["line"].as_u64().unwrap() <= 63 && hits[1]["end_line"].as_u64().unwrap() >= 63);
+    assert_eq!(
+        hits[1]["content"]
+            .as_str()
+            .unwrap()
+            .matches("helper();")
+            .count(),
+        2
+    );
+    assert!(hits[1]["line"].as_u64().unwrap() <= 63 && hits[1]["end_line"].as_u64().unwrap() >= 82);
+    let small = run(
+        root,
+        &[
+            "explore",
+            "quasar rollover",
+            "--no-semantic",
+            "--budget",
+            "60",
+        ],
+        0,
+    );
+    assert!(
+        small[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("log(\"λ\"); helper();")
+    );
     for extra in ["fn another() { helper(); }", "fn helper() {}"] {
         fs::write(&file, format!("{source}{extra}")).unwrap();
         let hits = run(root, &args, 0);
         assert_eq!(hits.as_array().unwrap().len(), 1, "{extra}");
     }
+}
+
+#[test]
+fn cross_file_caller_requires_a_unique_in_scope_lead() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("src")).unwrap();
+    let mut helpers = String::from("fn quasar_flush() { /* quasar rollover */ }\n");
+    for i in 0..12 {
+        helpers.push_str(&format!("fn option_{i}() {{ /* quasar rollover */ }}\n"));
+    }
+    fs::write(root.join("src/helpers.rs"), helpers).unwrap();
+    let driver = format!("fn drive() {{ {} quasar_flush(); }}", "work(); ".repeat(60));
+    fs::write(root.join("src/main.rs"), &driver).unwrap();
+    let find = |path| {
+        let hits = run(
+            root,
+            &[
+                "explore",
+                "quasar rollover",
+                path,
+                "--no-semantic",
+                "-n",
+                "4",
+            ],
+            0,
+        );
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["name"] == "drive")
+    };
+    assert!(find("."));
+    assert!(!find("src/helpers.rs"));
+    for extra in ["fn another() { quasar_flush(); }", "fn quasar_flush() {}"] {
+        fs::write(root.join("outside.rs"), extra).unwrap();
+        assert!(!find("."));
+        assert!(find("src"));
+    }
+}
+
+#[test]
+fn compound_file_stem_favors_the_relevant_documented_method() {
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("other.rs"),
+        "/// Restore journal checkpoint on replay.\nfn resume() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("journal-replay.rs"),
+        "/// Restore journal checkpoint.\nfn resume() {}\n",
+    )
+    .unwrap();
+    let hits = run(
+        tmp.path(),
+        &["journal checkpoint replay", "--no-semantic", "-n", "2"],
+        0,
+    );
+    assert_eq!(hits[0]["file"], "journal-replay.rs");
+    assert_eq!(hits[1]["file"], "journal-replay.rs");
+    assert_eq!(hits[1]["name"], "resume");
 }
 
 #[test]

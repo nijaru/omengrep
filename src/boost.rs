@@ -142,6 +142,17 @@ pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonym
         {
             boost *= 2.5;
         }
+        // A compound filename can identify the subsystem even when
+        // individual methods have generic names.
+        if !is_code_query
+            && terms.is_task()
+            && let Some(stem) = std::path::Path::new(&r.file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+            && terms.covers_name(stem)
+        {
+            boost *= 1.25;
+        }
         boost = boost.min(4.0);
         if !wants_support {
             boost *= support_weight(&r.file);
