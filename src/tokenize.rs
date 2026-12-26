@@ -168,9 +168,8 @@ pub fn split_identifiers(text: &str) -> String {
     format!("{text} {}", extra.join(" "))
 }
 
-/// Terms from a reference block, not from an explicit user query. Skip
-/// boilerplate keywords so sharing only `def` or `return` isn't a match.
-pub(crate) fn similarity_terms(content: &str) -> String {
+/// Distinct terms without boilerplate keywords such as `def` and `return`.
+pub(crate) fn similarity_terms(content: &str) -> Vec<String> {
     let expanded = split_identifiers(content);
     let mut terms: Vec<_> = expanded
         .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
@@ -180,7 +179,7 @@ pub(crate) fn similarity_terms(content: &str) -> String {
         .collect();
     terms.sort_unstable();
     terms.dedup();
-    terms.join(" ")
+    terms
 }
 
 /// Extract lowercase terms from text, splitting camelCase and snake_case identifiers.

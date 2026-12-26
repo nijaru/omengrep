@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::catalog;
 use crate::manifest::Manifest;
 use crate::model::{self, Embedder};
-use crate::vectors::VectorStore;
+use crate::vectors::{SIMILARITY_FLOOR, VectorStore};
 
 use crate::index::{
     CATALOG_FILE, CURRENT_FILE, GENERATIONS_DIR, INDEX_DIR, MANIFEST_FILE, VECTORS_FILE,
@@ -156,6 +156,7 @@ impl Index {
         &self,
         query: &str,
         k: usize,
+        check_terms: bool,
         eligible: impl Fn(i64) -> bool + Sync,
     ) -> Result<Vec<(i64, f32)>> {
         anyhow::ensure!(
@@ -180,6 +181,136 @@ impl Index {
             embedding.len() == self.manifest.dims,
             "model returned a query embedding with the wrong dimension"
         );
-        Ok(vectors.top_k_where(&embedding, k, eligible))
+        // Only a multiword text query can admit a borderline candidate.
+        // If any full block qualifies, keep the original ranking unchanged.
+        const NEAR_MISS_FLOOR: f32 = 0.25;
+        let floor = if check_terms {
+            NEAR_MISS_FLOOR
+        } else {
+            SIMILARITY_FLOOR
+        };
+        let mut hits = vectors.top_k_where(&embedding, k, floor, eligible);
+        let strong = hits.partition_point(|&(_, score)| score >= SIMILARITY_FLOOR);
+        if strong == 0
+            && let Some(&(id, _)) = hits.first()
+        {
+            let content: String = self.conn.query_row(
+                "SELECT substr(content, 1, 4096) FROM blocks WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            if terms_agree(model.as_ref(), query, &content)? {
+                hits.truncate(1);
+                return Ok(hits);
+            }
+        }
+        hits.truncate(strong);
+        Ok(hits)
+    }
+}
+
+/// A weak block average can reflect a single accidental association.
+/// Require two query words whose nearest matches are different source
+/// words. This bounded second pass uses the already loaded model.
+fn terms_agree(model: &dyn Embedder, query: &str, content: &str) -> Result<bool> {
+    fn words(text: &str) -> impl Iterator<Item = String> {
+        crate::tokenize::similarity_terms(text)
+            .into_iter()
+            .filter(|term| term.len() >= 3 && !crate::synonyms::is_filler(term))
+    }
+    let mut terms: Vec<_> = words(query).take(24).collect();
+    let n = terms.len();
+    terms.extend(words(content).take(64));
+    let input: Vec<_> = terms.iter().map(String::as_str).collect();
+    if n < 2 || input.len() < n + 2 {
+        return Ok(false);
+    }
+    let vectors = model.embed(&input)?;
+    anyhow::ensure!(
+        vectors.len() == input.len() && vectors.iter().all(|v| v.len() == model.dims()),
+        "model returned invalid term embeddings"
+    );
+    let (queries, words) = vectors.split_at(n);
+    let mut first = None;
+    for q in queries {
+        let best = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, w.iter().zip(q).map(|(a, b)| a * b).sum::<f32>()))
+            .filter(|(_, score)| *score >= SIMILARITY_FLOOR)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, _)) = best
+            && *first.get_or_insert(i) != i
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestModel;
+
+    impl Embedder for TestModel {
+        fn id(&self) -> &str {
+            "term-agreement-test"
+        }
+        fn dims(&self) -> usize {
+            3
+        }
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|&s| match s {
+                    "hotel" | "lodging" | "inn" => vec![0., 1., 0.],
+                    "costs" | "expenses" => vec![0., 0., 1.],
+                    s if s.starts_with("text ") => {
+                        let score: f32 = if s.contains("strong") { 0.5 } else { 0.27 };
+                        vec![score, (1.0 - score * score).sqrt(), 0.]
+                    }
+                    _ => vec![1., 0., 0.],
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn confirmation_requires_distinct_terms_on_both_sides() -> Result<()> {
+        assert!(terms_agree(&TestModel, "hotel costs", "lodging expenses")?);
+        assert!(!terms_agree(&TestModel, "hotel inn", "lodging expenses")?);
+        assert!(!terms_agree(&TestModel, "hotel hotel", "lodging expenses")?);
+        assert!(!terms_agree(&TestModel, "hotel costs", "lodging only")?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_confirm_a_near_miss_when_no_eligible_block_qualifies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "lodging expenses")?;
+        std::fs::write(root.join("b.txt"), "strong")?;
+        crate::index::build(root, &TestModel, true)?;
+        let index = Index::open(root)?.with_query_model(Some(Box::new(TestModel)))?;
+        let id: i64 =
+            index
+                .conn
+                .query_row("SELECT id FROM blocks WHERE file='a.txt'", [], |r| r.get(0))?;
+        let query = "hotel costs";
+        let all = index.rank_vectors(query, 10, true, |_| true)?;
+        assert_eq!(all.len(), 1);
+        assert_ne!(all[0].0, id);
+        let scoped = index.rank_vectors(query, 10, true, |i| i == id)?;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].0, id);
+        assert!(scoped[0].1 < SIMILARITY_FLOOR);
+        assert!(
+            index
+                .rank_vectors(query, 10, false, |i| i == id)?
+                .is_empty()
+        );
+        Ok(())
     }
 }

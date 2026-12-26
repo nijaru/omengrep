@@ -44,8 +44,9 @@ fn shortlist(
     if let Some(&(_, best)) = cosines.first() {
         // Vector scans are descending and have a positive similarity floor.
         // Give the best match the same weight as a first-place BM25
-        // result with full term coverage (2x). Preserve cosine ratios.
-        let scale = 2.0 / ((RRF_K + 1.0) * best);
+        // result with full term coverage (2x). A term-confirmed
+        // near miss keeps its discount instead of getting a full vote.
+        let scale = 2.0 / ((RRF_K + 1.0) * best.max(crate::vectors::SIMILARITY_FLOOR));
         for &(id, cosine) in cosines {
             scores.entry(id).or_default().1 = cosine * scale;
         }
@@ -129,7 +130,7 @@ pub(crate) fn search_with_signal(
     let bm25_hits = bm25_search(conn, &terms.text, pool, &eligible)?;
     let trigram_hits = trigram_search(conn, query, pool, &eligible)?;
     let vector_hits = if with_semantic {
-        index.rank_vectors(query, pool, |id| eligible.contains(id))?
+        index.rank_vectors(query, pool, terms.is_task(), |id| eligible.contains(id))?
     } else {
         Vec::new()
     };
@@ -225,11 +226,11 @@ pub(crate) fn similar_filtered(
         return Ok(Vec::new());
     }
     let vector_hits = if with_semantic {
-        index.rank_vectors(&ref_content, pool, |id| eligible.contains(id))?
+        index.rank_vectors(&ref_content, pool, false, |id| eligible.contains(id))?
     } else {
         Vec::new()
     };
-    let ref_terms = crate::tokenize::similarity_terms(&ref_content);
+    let ref_terms = crate::tokenize::similarity_terms(&ref_content).join(" ");
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
     let (fused, semantic) = shortlist(&[(1.0, vector_hits), (0.5, bm25_hits)], &[], k);
@@ -608,6 +609,13 @@ mod tests {
             [2, 1, 3]
         );
         assert_eq!(hits[0].score, 2.0 * hits[2].score);
+    }
+
+    #[test]
+    fn a_confirmed_near_miss_does_not_get_a_full_semantic_vote() {
+        let (_, scores) = shortlist(&[], &[(1, 0.27)], 1);
+        let (_, full) = shortlist(&[], &[(1, 0.45)], 1);
+        assert!(scores[&1] > 0.0 && scores[&1] < full[&1]);
     }
 
     #[test]

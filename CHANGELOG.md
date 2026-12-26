@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Multiword searches now use relative semantic similarity alongside keyword ranks. Keyword bonuses no longer multiply the semantic contribution.
+- Multiword searches now use relative semantic similarity alongside keyword ranks. Keyword bonuses no longer multiply the semantic contribution. When no block meets the normal similarity threshold, two independent word matches can recover one borderline result.
 - Removed `outline` and `context` and the unreleased `explore`, `refs`, `files`, and `show` commands. These words now work as ordinary queries.
 - Dropped navigation data from the index. Run `og build` once at the root of each existing index to upgrade to schema 7.
 

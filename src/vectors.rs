@@ -14,7 +14,7 @@ use rayon::prelude::*;
 const FP16_BYTES: usize = 2;
 
 /// Reject low similarities and zero-filled rows before fusion.
-const SIMILARITY_FLOOR: f32 = 0.30;
+pub(crate) const SIMILARITY_FLOOR: f32 = 0.30;
 
 /// An open vector store for a published generation.
 pub struct VectorStore {
@@ -71,16 +71,18 @@ impl VectorStore {
     /// `query` must be unit-normalized. Rowids are 1-based, matching blocks.id.
     #[cfg(test)]
     fn top_k(&self, query: &[f32], k: usize) -> Vec<(i64, f32)> {
-        self.top_k_where(query, k, |_| true)
+        self.top_k_where(query, k, SIMILARITY_FLOOR, |_| true)
     }
 
     pub(crate) fn top_k_where(
         &self,
         query: &[f32],
         k: usize,
+        floor: f32,
         eligible: impl Fn(i64) -> bool + Sync,
     ) -> Vec<(i64, f32)> {
         debug_assert_eq!(query.len(), self.dims, "query/vector dim mismatch");
+        debug_assert!(floor > 0.0, "deleted rows must remain ineligible");
         if k == 0 {
             return Vec::new();
         }
@@ -98,7 +100,7 @@ impl VectorStore {
                     let lane = [bytes[j * FP16_BYTES], bytes[j * FP16_BYTES + 1]];
                     dot += q * half::f16::from_le_bytes(lane).to_f32();
                 }
-                (dot >= SIMILARITY_FLOOR).then_some((rowid, dot))
+                (dot >= floor).then_some((rowid, dot))
             })
             .collect();
         // The same total order selects and sorts, including ties at the cutoff.
@@ -270,7 +272,7 @@ mod tests {
         eligible_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         for k in [0, 1, 7, 15, 32, eligible_scores.len(), usize::MAX] {
             assert_eq!(
-                store.top_k_where(&[1.0, 0.0], k, eligible),
+                store.top_k_where(&[1.0, 0.0], k, SIMILARITY_FLOOR, eligible),
                 eligible_scores[..k.min(eligible_scores.len())],
                 "k={k}"
             );
