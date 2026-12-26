@@ -78,6 +78,89 @@ fn task_vocabulary_finds_compound_symbols_without_a_model() {
 }
 
 #[test]
+fn task_actions_match_short_qualified_names_without_promoting_long_test_names() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("jobs.rs"),
+        concat!(
+            "fn stop() {}\n",
+            "fn job_cancellation_token() {}\n",
+            "fn test_job_cancellation_token_after_shutdown() {}\n",
+            "fn reconnect_stream() {}\n",
+        ),
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("stop a job", "job_cancellation_token"),
+        ("recover stream", "reconnect_stream"),
+        ("stop", "stop"),
+    ] {
+        let hits = run(root, &[query, "--no-semantic"], 0);
+        assert_eq!(hits[0]["name"], expected, "{query}");
+    }
+}
+
+#[test]
+fn error_phrases_find_both_status_codes_and_literal_prose() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("response.rs"),
+        "fn check(status: u16) {\n    let max = 1429;\n    prepare();\n    fetch();\n    if status == 429 { wait(); }\n}\n").unwrap();
+    fs::write(
+        root.join("guide.txt"),
+        "Too many requests can overload the service.",
+    )
+    .unwrap();
+    fs::write(root.join("batch.rs"), "fn batch() { let size = 429; }").unwrap();
+    let hits = run(root, &["too many requests", "--no-semantic"], 0);
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "check")
+    );
+    assert!(
+        !hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "batch")
+    );
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == "guide.txt")
+    );
+    og(root)
+        .args([
+            "too many requests",
+            "--no-semantic",
+            "-C",
+            "1",
+            "response.rs",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("if status == 429"));
+}
+
+#[test]
+fn preview_prefers_a_distinct_setting_over_repeated_service_names() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("service.yaml"),
+        "name: worker\nimage: worker\nreplicas: 2\nlabels:\n  role: scheduler\nresources:\n  memory: 128Mi\n").unwrap();
+    og(root)
+        .args(["worker memory", "--no-semantic", "-C", "1", "service.yaml"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("service.yaml:7"))
+        .stdout(predicates::str::contains("memory: 128Mi"));
+}
+
+#[test]
 fn questions_match_the_action_not_just_the_question_words() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

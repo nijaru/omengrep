@@ -20,6 +20,8 @@ git diff | og "migration" -
 
 ### Search
 
+- Search for actions such as `back up` and `stop` using related implementation names. Full HTTP error phrases such as `too many requests` also match status codes in HTTP context. Previews favor specific settings over repeated labels when matches tie.
+
 - Repeat `-g` to include or exclude paths. `--hidden` and `--no-ignore` search temporary indexes without changing the normal cache.
 - Exact definition names rank first. Multiword queries recognize related word forms and compounds like `sign out`, give adjacent terms extra weight, and reduce matches on question words alone.
 - Semantic similarity contributes independently of keyword boosts. When no block clears the usual threshold, two independent word matches can recover a borderline result.

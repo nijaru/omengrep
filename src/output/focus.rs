@@ -9,6 +9,7 @@ use crate::types::SearchResult;
 /// identifiers and broad synonym groups cannot win by frequency alone.
 pub(crate) struct Focus {
     phrase: String,
+    http_status: Option<String>,
     words: HashMap<String, u64>,
     aliases: HashMap<String, u64>,
     stems: HashMap<String, u64>,
@@ -66,6 +67,7 @@ impl Focus {
         }
         Self {
             phrase,
+            http_status: terms.http_status,
             words,
             aliases,
             stems,
@@ -89,8 +91,17 @@ impl Focus {
         let mut quote = None;
         let mut signature = code;
         let mut signals = Vec::with_capacity(lines.len());
+        let mut seen = 0u64;
+        let mut repeated = 0u64;
         for (idx, line) in lines.iter().enumerate() {
-            if line.to_lowercase().contains(&self.phrase) {
+            let lower = line.to_lowercase();
+            if lower.contains(&self.phrase)
+                || self.http_status.as_ref().is_some_and(|code| {
+                    lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == code)
+                })
+            {
                 return idx;
             }
             let text = line.trim();
@@ -134,13 +145,17 @@ impl Focus {
                     signal.aliases |= mask;
                 }
             }
+            // Break ties in favor of a specific setting over a repeated
+            // subject, such as a service name throughout a manifest.
+            repeated |= seen & signal.words;
+            seen |= signal.words;
             signals.push(signal);
         }
         // Rank compact neighborhoods rather than isolated lines. A nearby
         // comment can explain a branch; a docstring alone is weaker than
         // corroboration in the implementation.
         let width = width.clamp(1, 5).min(lines.len());
-        let mut best = (0, 0, 0, 0, 0);
+        let mut best = (0, 0, 0, 0, 0, 0);
         let mut anchor = 0;
         for (start, region) in signals.windows(width).enumerate() {
             let center = &region[width / 2];
@@ -173,6 +188,7 @@ impl Focus {
                     + 6 * u32::from(explanation.is_some()),
                 explanation.map_or(0, |i| region[i].words.count_ones()),
                 explanation.map_or(0, |i| width - i),
+                (words & !repeated).count_ones(),
                 center.words.count_ones(),
                 center.aliases.count_ones(),
             );

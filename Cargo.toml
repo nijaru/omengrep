@@ -58,6 +58,7 @@ tree-sitter-hcl = "1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 safetensors = "0.8"
 hf-hub = "0.5"
+http = "1"
 half = "2"
 
 [dev-dependencies]

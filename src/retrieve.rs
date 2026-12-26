@@ -141,7 +141,17 @@ pub(crate) fn search_with_signal(
     // buried beneath documents repeating its individual words. Use only
     // original neighbors, never pairs manufactured by query expansion.
     let mut channels = vec![(1.0, bm25_hits), (0.7, trigram_hits)];
-    if terms.is_task() || !terms.compounds.is_empty() {
+    if let Some(code) = &terms.http_status {
+        // A complete reason phrase or a code with HTTP context is stronger
+        // evidence than isolated words. A batch size of 500 is not an error.
+        let expr = format!(
+            r#"{} OR ({} AND ("status" OR "http" OR "response"))"#,
+            fts_quote(query),
+            fts_quote(code)
+        );
+        // Match the combined weight of a keyword and a top vector hit.
+        channels.push((3.0, fts_search(conn, "block_fts", &expr, pool, &eligible)?));
+    } else if terms.is_task() || !terms.compounds.is_empty() {
         let words: Vec<_> = query
             .split_whitespace()
             .take(24)

@@ -106,6 +106,7 @@ static SYNONYMS: &[(&str, &[&str])] = &[
     ("schema", &["model", "struct", "definition", "type"]),
     ("migrate", &["schema", "database", "upgrade", "alter"]),
     ("transaction", &["commit", "rollback", "atomic", "db"]),
+    ("backup", &["dump"]),
     // Caching
     ("cache", &["buffer", "memo", "store", "memoize", "ttl"]),
     ("buffer", &["cache", "queue", "channel", "stream"]),
@@ -305,11 +306,19 @@ fn vocabulary(word: &str, task: bool) -> Option<(&'static str, &'static [&'stati
         })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NameMatch {
+    None,
+    Qualified,
+    Full,
+}
+
 /// Keep the normalized query separate from BM25 expansions. A bare
 /// identifier keeps its original spelling.
 pub(crate) struct QueryTerms<'a> {
     pub semantic: std::borrow::Cow<'a, str>,
     pub compounds: Vec<String>,
+    pub http_status: Option<String>,
     pub text: String,
     groups: Vec<Vec<String>>,
 }
@@ -334,6 +343,20 @@ pub(crate) fn singular(word: &str) -> Option<String> {
     word.strip_suffix('s')
         .filter(|base| !base.ends_with(['s', 'u', 'i']))
         .map(str::to_owned)
+}
+
+fn http_error_code(query: &str) -> Option<String> {
+    use http::StatusCode;
+    let phrase = query.trim().trim_end_matches(['?', '.', '!']);
+    // Short phrases like "not found" are common outside HTTP.
+    phrase.split_whitespace().nth(2)?;
+    (400..600).find_map(|n| {
+        let status = StatusCode::from_u16(n).ok()?;
+        let reason = status.canonical_reason()?;
+        reason
+            .eq_ignore_ascii_case(phrase)
+            .then(|| status.as_str().to_owned())
+    })
 }
 
 // Join only adjacent words with an established meaning in our vocabulary.
@@ -416,6 +439,8 @@ impl<'a> QueryTerms<'a> {
                     "filesystem" | "filesystems" => &["fs", "path", "file"],
                     "missing" => &["pending"],
                     "cleanup" => &["gc", "prune"],
+                    "stop" => &["cancel", "cancellation", "abort", "interrupt"],
+                    "recover" | "recovery" => &["restore", "retry", "reconnect"],
                     "combine" => &["merge", "fuse"],
                     _ => &[],
                 };
@@ -434,6 +459,7 @@ impl<'a> QueryTerms<'a> {
         Self {
             semantic,
             compounds,
+            http_status: http_error_code(query),
             text,
             groups,
         }
@@ -502,38 +528,41 @@ impl<'a> QueryTerms<'a> {
         self.groups.iter().map(Vec::as_slice)
     }
 
-    /// Every component must match, with evidence from at least two
-    /// different query words. One broad synonym list isn't enough.
-    pub fn covers_name(&self, name: &str) -> bool {
+    /// One broad synonym list cannot explain a compound name. A single
+    /// extra qualifier is weaker evidence and also needs a literal match.
+    pub(crate) fn name_match(&self, name: &str) -> NameMatch {
         if !self.is_task() {
-            return false;
+            return NameMatch::None;
         }
         let parts = crate::tokenize::extract_terms(name);
-        if parts.len() < 2 {
-            return false;
-        }
-        let mut matched = None;
-        let mut distinct = false;
-        for part in parts {
-            let base = singular(&part);
-            // Literal matches take precedence when two groups share
-            // an alias (e.g. "auth login" matches both words directly).
-            let Some(idx) = self
-                .groups
-                .iter()
-                .position(|forms| forms[0] == part)
-                .or_else(|| {
-                    self.groups.iter().position(|forms| {
-                        forms.contains(&part) || base.as_ref().is_some_and(|b| forms.contains(b))
-                    })
+        let mut matched = 0u32;
+        let mut literal = false;
+        let mut full = true;
+        for part in &parts {
+            let exact = self.groups.iter().position(|forms| forms[0] == *part);
+            literal |= exact.is_some();
+            let group = exact.or_else(|| {
+                let base = singular(part);
+                self.groups.iter().position(|forms| {
+                    forms.contains(part) || base.as_ref().is_some_and(|b| forms.contains(b))
                 })
-            else {
-                return false;
-            };
-            distinct |= matched.is_some_and(|m| m != idx);
-            matched = Some(idx);
+            });
+            if let Some(idx) = group.filter(|&idx| !is_filler(&self.groups[idx][0])) {
+                matched |= 1 << idx;
+            } else {
+                full = false;
+            }
         }
-        distinct
+        let covered = matched.count_ones() as usize;
+        if covered < 2 {
+            NameMatch::None
+        } else if full {
+            NameMatch::Full
+        } else if literal && parts.len() == covered + 1 {
+            NameMatch::Qualified
+        } else {
+            NameMatch::None
+        }
     }
 }
 
@@ -551,6 +580,19 @@ mod tests {
         assert_eq!(terms.compounds, ["SIGN OUT"]);
         assert_eq!(terms.text, "signout logout");
         assert_eq!(QueryTerms::new("set up").semantic, "setup");
+        assert_eq!(QueryTerms::new("back up files").semantic, "backup files");
+        assert_eq!(
+            QueryTerms::new("Internal Server Error")
+                .http_status
+                .as_deref(),
+            Some("500")
+        );
+        assert!(QueryTerms::new("not found").http_status.is_none());
+        assert!(
+            QueryTerms::new("too many requests pending")
+                .http_status
+                .is_none()
+        );
         assert_eq!(QueryTerms::new("sign a token").semantic, "sign a token");
         assert_eq!(QueryTerms::new("sign_out").semantic, "sign_out");
         assert!(expand_query("sign a token").contains("signature"));
@@ -562,11 +604,20 @@ mod tests {
     #[test]
     fn independent_words_are_required_for_compound_name_credit() {
         let terms = QueryTerms::new("auth login");
-        assert!(terms.covers_name("authLogin"));
-        assert!(!QueryTerms::new("file metadata").covers_name("read_write"));
-        assert!(!terms.covers_name("auth_login_fixture"));
-        assert!(!QueryTerms::new("missing_vectors").covers_name("embed_pending"));
-        assert!(QueryTerms::new("fill missing vectors").covers_name("embed_pending"));
+        assert_eq!(terms.name_match("authLogin"), NameMatch::Full);
+        assert_eq!(
+            QueryTerms::new("file metadata").name_match("read_write"),
+            NameMatch::None
+        );
+        assert_eq!(terms.name_match("auth_login_fixture"), NameMatch::Qualified);
+        assert_eq!(terms.name_match("auth_login_fixture_test"), NameMatch::None);
+        assert_eq!(
+            QueryTerms::new("missing_vectors").name_match("embed_pending"),
+            NameMatch::None
+        );
+        let task = QueryTerms::new("fill missing vectors");
+        assert_eq!(task.name_match("embed_pending"), NameMatch::Full);
+        assert_eq!(task.name_match("embed_pending_jobs"), NameMatch::None);
     }
 
     #[test]
@@ -581,7 +632,10 @@ mod tests {
 
     #[test]
     fn inflections_reuse_vocabulary_only_for_tasks() {
-        assert!(QueryTerms::new("validating invoices").covers_name("check_invoice"));
+        assert_eq!(
+            QueryTerms::new("validating invoices").name_match("check_invoice"),
+            NameMatch::Full
+        );
         for identifier in ["validating", "permissions", "filesystem"] {
             assert_eq!(expand_query(identifier), identifier);
         }

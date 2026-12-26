@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::synonyms::NameMatch;
 use crate::tokenize;
 use crate::types::SearchResult;
 
@@ -156,13 +157,12 @@ pub(crate) fn boost_results(
             }
         }
 
-        // Require independent evidence for a whole compound name, not
-        // a single generic synonym shared by many implementations.
-        if !is_code_query
-            && matches!(block_type.as_str(), "function" | "method" | "class")
-            && terms.covers_name(&r.name)
-        {
-            boost *= 2.5;
+        if !is_code_query && matches!(block_type.as_str(), "function" | "method" | "class") {
+            boost *= match terms.name_match(&r.name) {
+                NameMatch::Full => 2.5,
+                NameMatch::Qualified => 1.5,
+                NameMatch::None => 1.0,
+            };
         }
         // A filename can identify the subsystem even when individual
         // methods have generic names. A single word must match literally.
@@ -172,7 +172,7 @@ pub(crate) fn boost_results(
                 .file_stem()
                 .and_then(|s| s.to_str())
         {
-            if terms.covers_name(stem) {
+            if terms.name_match(stem) == NameMatch::Full {
                 boost *= 1.25;
             } else if count >= 2
                 && !crate::synonyms::is_filler(stem)

@@ -1367,6 +1367,7 @@ dependencies = [
  "globset",
  "half",
  "hf-hub",
+ "http",
  "ignore",
  "insta",
  "memmap2",
