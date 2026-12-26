@@ -11,8 +11,8 @@ use crate::retrieve;
 use crate::scope::Scope;
 use crate::types::{FileRef, SearchResult};
 
-/// Search a query against the nearest index, applying scope and filters
-/// before ranking and limiting results.
+/// Search the nearest index, or search stdin (`-`) and unindexed files
+/// in isolation. Apply scope and filters before ranking and limiting.
 pub fn run_search(
     query: &str,
     path: &Path,
@@ -21,6 +21,9 @@ pub fn run_search(
     quiet: bool,
     filters: &Filters,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
+    if path.as_os_str() == "-" {
+        return index::oneshot::search(None, query, num_results, with_semantic, filters);
+    }
     let start = path
         .canonicalize()
         .with_context(|| format!("opening search path {}", path.display()))?;
@@ -29,6 +32,8 @@ pub fn run_search(
     }
     let (index_root, idx) = if let Some(root) = index::find_index_root(&start)? {
         (root, index::open_for_search(root, quiet, with_semantic)?)
+    } else if start.is_file() {
+        return index::oneshot::search(Some(&start), query, num_results, with_semantic, filters);
     } else if auto_build_enabled() {
         let Some(index) = index::open_on_demand(&start, quiet, with_semantic)? else {
             return Ok((start, Vec::new(), false));

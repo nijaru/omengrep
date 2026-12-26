@@ -13,6 +13,7 @@
 //!         └── manifest.json
 //! ```
 
+pub(crate) mod oneshot;
 mod snapshot;
 
 use std::io::Write as _;
