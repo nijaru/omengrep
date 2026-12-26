@@ -2,22 +2,34 @@
 
 ## Unreleased
 
-- Searches recover when a concurrent `og clean` removes the index during opening. `og clean` also accepts the former root of a moved or deleted project.
-- Large builds and refreshes now read changed files in batches. Directory scans skip files with NUL bytes anywhere in the content.
-- `og model install` can repair a damaged cached model.
+## [0.0.5] - 2026-12-26
 
-- Default previews now show up to three lines with shared indentation removed. Text results use shorter nearby paths and omit redundant file labels and timing summaries. Use `-C 5` for longer previews or `-C 0` for headers only.
+Search several paths at once, search a single file without indexing its parent, or pipe text to `og` with `-`.
 
-- Recognize phrases like `sign out` and `look up` before expanding individual words, reduce matches from question words alone, and favor files named for the requested subsystem.
+```sh
+og "retry policy" src docs
+og -g '*.rs' -g '!tests/**' "connection timeout" .
+git diff | og "migration" -
+```
 
-- Search multiple files and directories together, read stdin with `-`, and filter with repeated `-g` globs. `--hidden` and `--no-ignore` use temporary indexes.
-- Moved indexes to the user cache. `og status` shows the location; `OG_CACHE_DIR` overrides it. Existing `.og/` directories are ignored and left untouched.
-- Reduced semantic startup work by keeping model weights in half precision and loading the pinned tokenizer directly.
-- Multi-path searches share model weights and reuse the current index snapshot across sibling paths. Scoped searches skip unrelated ranges of the full-text index.
+### Upgrading
 
-- Multiword searches now use relative semantic similarity alongside keyword ranks. Keyword bonuses no longer multiply the semantic contribution. When no block meets the normal similarity threshold, two independent word matches can recover one borderline result.
-- Removed `outline` and `context` and the unreleased `explore`, `refs`, `files`, and `show` commands. These words now work as ordinary queries.
-- Dropped navigation data from the index. Search again or run `og build` to populate the new cache with schema 7.
+- Indexes now live in the user cache. Existing `.og/` directories are ignored and left untouched. Search again or run `og build` to create a schema 7 index. Use `og status` to see its location or `OG_CACHE_DIR` to choose another cache directory.
+- Removed `og outline` and `og context`. Both words now work as ordinary queries.
+- Default previews show up to three lines, with shared indentation removed and shorter paths for nearby files. Use `-C 5` for longer previews or `-C 0` for headers only. Text links point to the first line shown; JSON keeps the full block and original line range.
+
+### Search
+
+- Repeat `-g` to include or exclude paths. `--hidden` and `--no-ignore` search temporary indexes without changing the normal cache.
+- Exact definition names rank first. Multiword queries recognize related word forms and compounds like `sign out`, give adjacent terms extra weight, and reduce matches on question words alone.
+- Semantic similarity contributes independently of keyword boosts. When no block clears the usual threshold, two independent word matches can recover a borderline result.
+- Semantic searches load the model faster and share it across paths. Sibling paths reuse an open index, and scoped searches skip unrelated ranges of the full-text index.
+
+### Reliability
+
+- Large builds and refreshes read changed files in batches. Scans skip files with NUL bytes anywhere in the content.
+- Searches recover when a concurrent `og clean` removes an index during opening. To clear a moved or deleted project's old cache, run `og clean /former/project/root`.
+- `og model install` can repair an unreadable cached model.
 
 ## [0.0.4] - 2026-11-30
 

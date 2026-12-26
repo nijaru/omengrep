@@ -3,7 +3,7 @@ source: src/cli/mod.rs
 expression: tree
 ---
 === og ===
-og 0.0.4
+og 0.0.5
 Local semantic search for code and text
 
 Usage: og [FLAGS] <QUERY> [PATHS]…
