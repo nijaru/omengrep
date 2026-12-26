@@ -6,14 +6,15 @@ expression: tree
 og 0.0.4
 Local semantic search for code and text
 
-Usage: og [FLAGS] [QUERY] [PATHS]… <SUBCOMMAND>
+Usage: og [FLAGS] <QUERY> [PATHS]…
+       og <COMMAND> [ARGS]…
 
 Commands:
   build    Build or update index
-  clean    Delete index
+  clean    Remove cached index data
   model    Embedding model management
   similar  Find code similar to an indexed block
-  status   Show index status
+  status   Show index location and freshness
   help     Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -39,12 +40,19 @@ Flags:
       --exclude <EXCLUDE>  Exclude glob patterns
       --code-only          Exclude docs (md, txt, rst)
       --no-semantic        Keyword-only search (no embedding model)
-  -C, --context <CONTEXT>  Content preview lines (0 = none)
-                           (default: 5)
+  -C, --context <CONTEXT>  Preview lines per result (0 = headers only)
+                           (default: 3)
   -e, --regex <REGEX>      Filter results by regex (applied to content and name)
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
   -V, --version            Print version
+
+Examples:
+og "connection timeout" src docs
+og -g '*.rs' "retry policy"
+git diff | og "migration" -
+
+First search may download a 33 MB model. Use --no-semantic to skip it.
 
 === og similar ===
 Find code similar to an indexed block
@@ -71,8 +79,8 @@ Flags:
       --exclude <EXCLUDE>  Exclude glob patterns
       --code-only          Exclude docs (md, txt, rst)
       --no-semantic        Keyword-only search (no embedding model)
-  -C, --context <CONTEXT>  Content preview lines (0 = none)
-                           (default: 5)
+  -C, --context <CONTEXT>  Preview lines per result (0 = headers only)
+                           (default: 3)
   -e, --regex <REGEX>      Filter results by regex (applied to content and name)
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
@@ -95,7 +103,7 @@ Flags:
   -h, --help           Print help
 
 === og status ===
-Show index status
+Show index location and freshness
 
 Usage: og status [PATH]
 
@@ -107,7 +115,7 @@ Flags:
   -h, --help  Print help
 
 === og clean ===
-Delete index
+Remove cached index data
 
 Usage: og clean [-q --quiet] [PATH]
 

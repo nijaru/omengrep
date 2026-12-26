@@ -2,7 +2,6 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::Result;
 
@@ -38,7 +37,6 @@ pub fn run(
     params: &SearchParams<'_>,
 ) -> Result<()> {
     let filters = params.filters()?;
-    let t0 = Instant::now();
     let (results, lexical_matched) = search::search_paths(
         query,
         paths,
@@ -48,7 +46,6 @@ pub fn run(
         &filters,
         walk,
     )?;
-    let search_time = t0.elapsed();
 
     if results.is_empty() {
         return no_match(params.format, params.quiet, "No results found");
@@ -56,10 +53,9 @@ pub fn run(
 
     // Nearest neighbors need not contain the literal query. Keep the note off stdout.
     if !lexical_matched && !params.quiet {
-        eprintln!("Note: no keyword matches; showing nearest semantic candidates only");
+        eprintln!("Semantic matches only (no keyword matches)");
     }
 
-    let count = results.len();
     output::print_results(
         results,
         params.format,
@@ -67,14 +63,7 @@ pub fn run(
         params.context_lines,
         Some(query),
         params.highlight.then_some(query),
-    )?;
-
-    if !params.quiet && params.format.is_human() {
-        let word = if count == 1 { "result" } else { "results" };
-        eprintln!("{count} {word} ({:.2}s)", search_time.as_secs_f64());
-    }
-
-    Ok(())
+    )
 }
 
 fn no_match(format: OutputFormat, quiet: bool, message: &str) -> Result<()> {
@@ -92,7 +81,6 @@ pub fn run_similar(
     params: &SearchParams<'_>,
 ) -> Result<()> {
     let filters = params.filters()?;
-    let t0 = Instant::now();
     let (root, results) = search::run_similar(
         file_ref,
         path,
@@ -101,13 +89,11 @@ pub fn run_similar(
         params.quiet,
         &filters,
     )?;
-    let search_time = t0.elapsed();
 
     if results.is_empty() {
         return no_match(params.format, params.quiet, "No similar code found");
     }
 
-    let count = results.len();
     let highlight = match &file_ref.block {
         BlockRef::Name(name) if params.highlight => Some(name.as_str()),
         _ => None,
@@ -119,12 +105,5 @@ pub fn run_similar(
         params.context_lines,
         None,
         highlight,
-    )?;
-
-    if !params.quiet && params.format.is_human() {
-        let word = if count == 1 { "result" } else { "results" };
-        eprintln!("{count} similar {word} ({:.2}s)", search_time.as_secs_f64());
-    }
-
-    Ok(())
+    )
 }

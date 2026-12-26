@@ -17,7 +17,13 @@ use usage::{Args, Cli, Run, Subcommands};
 // unknown_flags = "error": clap parity — a mistyped flag must be a hard
 // error, not silently swallowed into the query positional (the default
 // "value" mode does that and a typo degrades into a nonsense search).
-#[usage(bin = "og", version, unknown_flags = "error")]
+#[usage(
+    bin = "og",
+    version,
+    unknown_flags = "error",
+    usage = "Usage: og [FLAGS] <QUERY> [PATHS]…\n       og <COMMAND> [ARGS]…",
+    after_help = "Examples:\n  og \"connection timeout\" src docs\n  og -g '*.rs' \"retry policy\"\n  git diff | og \"migration\" -\n\nFirst search may download a 33 MB model. Use --no-semantic to skip it."
+)]
 struct Og {
     /// Words or identifier to search for
     query: Option<String>,
@@ -86,8 +92,8 @@ struct SearchOptions {
     #[usage(long)]
     no_semantic: bool,
 
-    /// Content preview lines (0 = none)
-    #[usage(short = 'C', long, name = "context", default = "5")]
+    /// Preview lines per result (0 = headers only)
+    #[usage(short = 'C', long, name = "context", default = "3")]
     context_lines: usize,
 
     /// Filter results by regex (applied to content and name)
@@ -129,9 +135,9 @@ enum Command {
     Similar(Similar),
     /// Build or update index
     Build(Build),
-    /// Show index status
+    /// Show index location and freshness
     Status(Status),
-    /// Delete index
+    /// Remove cached index data
     Clean(Clean),
     /// Embedding model management
     Model(Model),
@@ -252,7 +258,7 @@ pub fn run() -> anyhow::Result<()> {
 
     match cli.command {
         Some(command) => command.run(),
-        // No subcommand: `og "query" [path]` is the default search
+        // No subcommand: `og "query" [paths...]` is the default search
         // surface; a completely bare `og` prints help.
         None => match cli.query {
             Some(query) => search::run(

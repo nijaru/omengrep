@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Default previews now show up to three lines with shared indentation removed. Text results use shorter nearby paths and omit redundant file labels and timing summaries. Use `-C 5` for longer previews or `-C 0` for headers only.
+
 - Recognize phrases like `sign out` and `look up` before expanding individual words, reduce matches from question words alone, and favor files named for the requested subsystem.
 
 - Search multiple files and directories together, read stdin with `-`, and filter with repeated `-g` globs. `--hidden` and `--no-ignore` use temporary indexes.

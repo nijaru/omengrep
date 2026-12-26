@@ -32,7 +32,7 @@ pub(crate) fn block_text(kind: &str, name: &str, content: &str) -> String {
 pub struct SearchResult {
     #[serde(skip)]
     pub(crate) block_id: i64,
-    /// File path (absolute for display, relative for JSON).
+    /// File path relative to the result root before display formatting.
     pub file: String,
     /// Block type.
     #[serde(rename = "type")]
@@ -116,10 +116,6 @@ impl OutputFormat {
         } else {
             Self::Default
         }
-    }
-
-    pub fn is_human(self) -> bool {
-        self == Self::Default
     }
 }
 

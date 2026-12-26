@@ -280,10 +280,12 @@ pub(crate) fn open_on_demand(
         return open_for_search_at(root, og_dir, quiet, models).map(Some);
     }
     if !quiet {
-        eprintln!("Building index for {} (first search)", root.display());
+        let n = changes.changed.len();
+        let unit = if n == 1 { "file" } else { "files" };
+        eprintln!("Indexing {n} {unit} for the first search…");
     }
     let model = models.map(QueryModels::load).transpose()?;
-    publish(root, og_dir, None, changes, model, quiet)?;
+    publish(root, og_dir, None, changes, model, true)?;
     Ok(Some(Index::open_at(root, og_dir)?.with_models(models)))
 }
 
@@ -527,7 +529,7 @@ fn refresh(
     let model = models
         .map(|models| idx.model_for_update(models))
         .transpose()?;
-    publish(index_root, og_dir, Some(idx), changes, model, quiet)?;
+    publish(index_root, og_dir, Some(idx), changes, model, true)?;
     if !quiet {
         eprintln!("Index updated");
     }

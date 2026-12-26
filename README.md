@@ -55,6 +55,7 @@ og --hidden --no-ignore "timeout" config
 
 # Options
 og -n 5 "error handling" .     # Limit to 5 results
+og -C 0 "retry" src            # One header per match, without previews
 og -- build .                  # Search for a literal command name, e.g. build
 og --json "auth" .             # JSON output
 og --no-content "auth" .       # JSON output without source content
@@ -78,7 +79,7 @@ Directory searches skip hidden and ignored files by default. `--hidden` includes
 
 Path, type, glob, exclude, and regex filters apply before the result limit, which is shared across paths. Repeat `-g` to include patterns or prefix a pattern with `!` to exclude it. The last matching pattern wins. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
-Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews favor an exact phrase or a cluster of query terms and link to the first line shown. Search JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
+Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Previews show up to three lines around an exact phrase or a cluster of query terms. They omit blank edges and shared indentation. The `path:line` header points to the first line shown. Use `-C 5` for more context or `-C 0` for headers at the original block locations. Search JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
 
 Search and similarity exit with 0 for results, 1 for no results (`[]` in JSON mode), or 2 for an error.
 

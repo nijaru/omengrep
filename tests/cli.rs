@@ -958,6 +958,54 @@ fn text_passages_find_late_content_at_its_source_lines() {
 }
 
 #[test]
+fn default_preview_trims_blank_edges_and_shared_indent_without_moving_json() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&docs).unwrap();
+    let source = "fn work() {\n    prepare();\n\n    submit_receipt();\n    if ready {\n        finish();\n    }\n}\n";
+    std::fs::write(src.join("jobs.rs"), source).unwrap();
+    let cmd = || {
+        let mut cmd = og();
+        cmd.current_dir(&docs)
+            .env_remove("OG_AUTO_BUILD")
+            .env("NO_COLOR", "1")
+            .args(["--no-semantic", "submit_receipt", "../src"]);
+        cmd
+    };
+    let file = Path::new("..").join("src").join("jobs.rs");
+    let file = file.display().to_string();
+    cmd()
+        .assert()
+        .success()
+        .stdout(format!(
+            "{file}:4  work  function\n  submit_receipt();\n  if ready {{\n"
+        ))
+        .stderr("Indexing 1 file for the first search…\n");
+    cmd()
+        .args(["-C", "0"])
+        .assert()
+        .success()
+        .stdout(format!("{file}:1  work  function\n"))
+        .stderr("");
+    cmd()
+        .args(["-C", "5"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  if ready {\n      finish();"))
+        .stderr("");
+    cmd().arg("-l").assert().success().stdout(format!(
+        "{}\n",
+        src.join("jobs.rs").canonicalize().unwrap().display()
+    ));
+    let json = cmd().arg("--json").assert().success();
+    let hits: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[0]["content"], source.trim_end());
+}
+
+#[test]
 fn text_search_preview_opens_at_the_shown_source_line() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_str().unwrap();

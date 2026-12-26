@@ -72,12 +72,11 @@ impl Focus {
         }
     }
 
-    pub fn preview_start(&self, content: &str, hit: &SearchResult, limit: usize) -> usize {
-        let lines: Vec<_> = content.lines().collect();
+    pub fn preview_start(&self, lines: &[&str], hit: &SearchResult, limit: usize) -> usize {
         if lines.len() <= limit || limit == 0 {
             return 0;
         }
-        let anchor = self.anchor(&lines, hit, limit);
+        let anchor = self.anchor(lines, hit, limit);
         anchor.saturating_sub(limit / 2).min(lines.len() - limit)
     }
 
@@ -202,10 +201,11 @@ mod tests {
             content: Some(content.into()),
             score: 1.0,
         };
+        let lines = content.lines().collect::<Vec<_>>();
         let focus = Focus::new("retry tasks after shutdown");
-        assert_eq!(focus.preview_start(content, &result, 5), 5);
-        assert_eq!(focus.preview_start(content, &result, 1), 6);
+        assert_eq!(focus.preview_start(&lines, &result, 5), 5);
+        assert_eq!(focus.preview_start(&lines, &result, 1), 6);
         let exact = Focus::new("pending tasks");
-        assert_eq!(exact.preview_start(content, &result, 1), 1);
+        assert_eq!(exact.preview_start(&lines, &result, 1), 1);
     }
 }

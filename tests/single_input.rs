@@ -90,7 +90,7 @@ fn stdin_has_a_literal_dash_path_even_when_a_file_named_dash_exists() {
         .write_stdin("needle")
         .assert()
         .success()
-        .stdout(contains("-:1 "));
+        .stdout(contains("-:1\n"));
     og(&root)
         .args(["--json", "--type", "rs", "needle", "-"])
         .write_stdin("needle")

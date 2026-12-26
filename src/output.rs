@@ -59,17 +59,31 @@ fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
     Cow::Owned(safe)
 }
 
-/// Prefer short paths under the calling directory; otherwise print an
-/// absolute path rather than a path relative to an implicit index root.
-fn display_paths() -> impl Fn(&Path, &str) -> PathBuf {
+/// In previews prefer a short path to a nearby sibling. Machine-readable
+/// file lists retain absolute paths outside the working directory.
+fn display_paths(previews: bool) -> impl Fn(&Path, &str) -> PathBuf {
     let cwd = std::env::current_dir().and_then(|p| p.canonicalize()).ok();
     move |root, file| {
         let abs = root.join(file);
-        if let Some(relative) = cwd.as_deref().and_then(|base| abs.strip_prefix(base).ok()) {
-            relative.to_path_buf()
-        } else {
-            abs
+        if let Some(base) = &cwd {
+            if let Ok(relative) = abs.strip_prefix(base) {
+                return relative.to_path_buf();
+            }
+            if previews {
+                let mut up = PathBuf::new();
+                for ancestor in base.ancestors().skip(1).take(2) {
+                    up.push("..");
+                    if let Ok(tail) = abs.strip_prefix(ancestor) {
+                        let short = up.join(tail);
+                        if short.as_os_str().len() < abs.as_os_str().len() {
+                            return short;
+                        }
+                        break;
+                    }
+                }
+            }
         }
+        abs
     }
 }
 
@@ -91,7 +105,7 @@ pub fn print_results(
         return print_located_json(&results);
     }
 
-    let display_path = display_paths();
+    let display_path = display_paths(format == OutputFormat::Default);
     let results: Vec<_> = results
         .into_iter()
         .map(|(root, mut result)| {
@@ -147,37 +161,86 @@ fn print_default(
     let dim = style(Style::new().dimmed());
     let bold = style(Style::new().bold());
 
-    for r in results {
-        let preview = r.content.as_deref().filter(|_| context_lines > 0);
-        let start = match (preview, &focus) {
-            (Some(content), Some(focus)) => focus.preview_start(content, r, context_lines),
-            _ => 0,
-        };
+    for (i, r) in results.iter().enumerate() {
+        let lines: Vec<_> = r
+            .content
+            .as_deref()
+            .filter(|_| context_lines > 0)
+            .into_iter()
+            .flat_map(str::lines)
+            .collect();
+        let mut start = focus
+            .as_ref()
+            .map_or(0, |f| f.preview_start(&lines, r, context_lines));
+        let mut preview = &lines[start..lines.len().min(start.saturating_add(context_lines))];
+        // The link points to the first source line actually shown.
+        if let Some(first) = preview.iter().position(|line| !line.trim().is_empty()) {
+            start += first;
+            preview = &preview[first..];
+        }
+        while preview.last().is_some_and(|line| line.trim().is_empty()) {
+            preview = &preview[..preview.len() - 1];
+        }
+        if i > 0 && context_lines > 0 {
+            writeln!(out)?;
+        }
         write!(
             out,
-            "{}:{} {} {}",
+            "{}:{}",
             path_style.style(printable(&r.file, false)),
             line_style.style(r.line + start),
-            dim.style(printable(&r.block_type, false)),
-            bold.style(printable(&r.name, false))
         )?;
+        if !matches!(r.block_type.as_str(), "text" | "file") {
+            write!(
+                out,
+                "  {}  {}",
+                bold.style(printable(&r.name, false)),
+                dim.style(printable(&r.block_type, false))
+            )?;
+        }
         if show_score {
             write!(out, " (score: {:.3})", r.score)?;
         }
         writeln!(out)?;
-        if let Some(content) = preview {
-            for line in content.lines().skip(start).take(context_lines) {
-                let line = printable(line, true);
-                if let Some(terms) = &highlight_terms {
-                    writeln!(out, "  {}", highlight_line(&line, terms))?;
-                } else {
-                    writeln!(out, "  {}", dim.style(line))?;
-                }
+        let indent = common_indent(preview);
+        for line in preview {
+            let line = line.strip_prefix(indent).unwrap_or(line).trim_end();
+            if line.is_empty() {
+                writeln!(out)?;
+                continue;
             }
-            writeln!(out)?;
+            let line = printable(line, true);
+            if let Some(terms) = &highlight_terms {
+                writeln!(out, "  {}", highlight_line(&line, terms))?;
+            } else {
+                writeln!(out, "  {line}")?;
+            }
         }
     }
     Ok(())
+}
+
+/// Remove only indentation shared by every nonblank line. Tabs and
+/// spaces are not interchangeable; preserve relative nesting.
+fn common_indent<'a>(lines: &[&'a str]) -> &'a str {
+    let Some(first) = lines.first() else {
+        return "";
+    };
+    let mut prefix = &first[..first.len() - first.trim_start_matches([' ', '\t']).len()];
+    for line in &lines[1..] {
+        if prefix.is_empty() {
+            break;
+        }
+        if !line.trim().is_empty() {
+            let n = prefix
+                .bytes()
+                .zip(line.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            prefix = &prefix[..n];
+        }
+    }
+    prefix
 }
 
 fn query_highlight_terms(query: &str) -> HashSet<String> {
