@@ -218,6 +218,53 @@ fn exact_definitions_win_across_roots_even_under_a_limit() {
 }
 
 #[test]
+fn query_variants_locate_distant_evidence_in_one_definition() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let padding = "    work();\r\n".repeat(45);
+    let source =
+        format!("fn process() {{\r\n    open_quasar();\r\n{padding}    close_nebula();\r\n}}");
+    fs::write(root.join("lib.rs"), &source).unwrap();
+    let full = run(root, &["--no-semantic", "close_nebula"], 0);
+    assert_eq!(full[0]["content"], source);
+    assert_eq!(full[0]["line"], 1);
+    assert_eq!(full[0]["end_line"], 49);
+
+    let hits = run(
+        root,
+        &[
+            "explore",
+            "open_quasar",
+            "--also",
+            "close_nebula",
+            "--no-semantic",
+            "--budget",
+            "120",
+        ],
+        0,
+    );
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    let mut cost = 0;
+    let mut previous = 0;
+    for (hit, needle) in hits.iter().zip(["open_quasar", "close_nebula"]) {
+        assert_eq!(hit["name"], "process");
+        let start = hit["line"].as_u64().unwrap() as usize;
+        let end = hit["end_line"].as_u64().unwrap() as usize;
+        assert!(start > previous);
+        previous = end;
+        let content = hit["content"].as_str().unwrap();
+        assert!(content.contains(needle));
+        assert_eq!(
+            content,
+            source.lines().collect::<Vec<_>>()[start - 1..end].join("\r\n")
+        );
+        cost += content.chars().count().div_ceil(4);
+    }
+    assert!(cost <= 120);
+}
+
+#[test]
 fn distinct_same_line_blocks_survive_but_repeated_hits_do_not() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -75,7 +75,7 @@ A query uses the nearest enclosing index if there is one. Otherwise, it indexes 
 
 Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
-Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews link to the line they start on; JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
+Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews favor an exact phrase or a cluster of query terms and link to the first line shown. Search JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
 
 Search, similarity, outline, and context exit with 0 for results, 1 for no results (`[]` in JSON mode), or 2 for an error.
 
@@ -90,7 +90,7 @@ og refs open_for_search src --json
 
 When a leading search result is a standalone comment, `og` can return the declaration immediately below it as a separate result. Both count toward the result limit and respect filters.
 
-`explore` prioritizes exact definitions, then lexical and related evidence, then semantic-only hits. Within each tier it interleaves paths and optional additional queries. It can follow one hop from leading lexical matches to a call or import target by name (calls prefer a unique definition in the same file; otherwise the name must be unique in scope), or to a local Markdown link target, preferring a matching heading fragment and then query terms. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. JSON ranges refer to the returned excerpts, not entire definitions.
+`explore` prioritizes exact definitions, then lexical and related evidence, then semantic-only hits. Within each tier it interleaves paths and optional additional queries. It can follow one hop from leading lexical matches to a call or import target by name (calls prefer a unique definition in the same file; otherwise the name must be unique in scope), or to a local Markdown link target, preferring a matching heading fragment and then query terms. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. Each `--also` query selects its own excerpt, so two queries can show different parts of one definition. JSON ranges refer to the returned excerpts, not entire definitions.
 
 `--budget` estimates source tokens at four characters each, excluding metadata. Oversized first lines are clipped around the match. Use `-n` to limit excerpts and `--no-semantic` to avoid the model. `refs` reports syntax-based observations by exact name with 1-based lines and byte columns. Coverage varies by language; it cannot prove caller identity or absence.
 

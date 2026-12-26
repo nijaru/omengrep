@@ -72,6 +72,12 @@ pub fn explore(
     );
     let mut origins = HashMap::new();
     let mut ranked = Vec::new();
+    // Two variants can retrieve the same long definition for different
+    // reasons. Localize independently; deduplicate only actual overlap.
+    let focuses: Vec<_> = queries
+        .iter()
+        .map(|q| crate::evidence::Focus::new(q))
+        .collect();
     let filters = Filters::default();
     let default = [PathBuf::from(".")];
     for path in if paths.is_empty() {
@@ -86,7 +92,7 @@ pub fn explore(
             continue;
         };
         let scope = Scope::within(&root, &start)?;
-        for query in queries {
+        for (query, focus) in queries.iter().zip(&focuses) {
             let (mut hits, lexical) = retrieve::search_with_signal(
                 &idx,
                 query,
@@ -108,22 +114,20 @@ pub fn explore(
                 origins
                     .entry(abs)
                     .or_insert_with(|| (root.clone(), relative));
-                ranked.push((rank, hit));
+                ranked.push((rank, hit, focus));
             }
         }
     }
-    ranked.sort_by_key(|(rank, hit)| (hit.tier, *rank));
-    let hits: Vec<_> = ranked.into_iter().map(|(_, hit)| hit).collect();
-    Ok(
-        crate::evidence::select_limited(&hits, &queries.join(" "), budget, limit)
-            .into_iter()
-            .map(|mut hit| {
-                let (root, file) = &origins[&hit.file];
-                hit.file = file.clone();
-                (root.clone(), hit)
-            })
-            .collect(),
-    )
+    ranked.sort_by_key(|(rank, hit, _)| (hit.tier, *rank));
+    let hits: Vec<_> = ranked.iter().map(|(_, hit, focus)| (hit, *focus)).collect();
+    Ok(crate::evidence::select_limited(&hits, budget, limit)
+        .into_iter()
+        .map(|mut hit| {
+            let (root, file) = &origins[&hit.file];
+            hit.file = file.clone();
+            (root.clone(), hit)
+        })
+        .collect())
 }
 
 pub fn references(name: &str, path: &Path) -> Result<(PathBuf, Vec<crate::relations::Relation>)> {

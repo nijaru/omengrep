@@ -272,7 +272,7 @@ pub(crate) struct QueryTerms<'a> {
     groups: Vec<Vec<String>>,
 }
 
-fn singular(word: &str) -> Option<String> {
+pub(crate) fn singular(word: &str) -> Option<String> {
     if word.len() < 5 || !word.is_ascii() {
         return None;
     }
@@ -328,6 +328,10 @@ impl<'a> QueryTerms<'a> {
 
     pub fn is_task(&self) -> bool {
         self.groups.len() >= 2
+    }
+
+    pub(crate) fn forms(&self) -> impl Iterator<Item = &[String]> {
+        self.groups.iter().map(Vec::as_slice)
     }
 
     /// Independent query terms represented in a call name, including

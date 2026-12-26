@@ -4,8 +4,7 @@
 //! snippets for a token budget: each returned result keeps its rank
 //! metadata but its `content`, `line`, and `end_line` describe only the
 //! window around the best query match in that block. The first content
-//! line is assumed to be `line` (the convention used by hydration and by
-//! `output::preview_start`), so trimming is a pure line-offset update.
+//! line is assumed to be `line`, as it is in the full search result.
 //!
 //! Selection is deterministic and input-order based:
 //! - Prefer distinct files within each match tier. A positive budget
@@ -22,8 +21,9 @@
 
 use std::collections::HashSet;
 
-use crate::tokenize;
+mod focus;
 use crate::types::SearchResult;
+pub(crate) use focus::Focus;
 
 /// Maximum number of lines in one snippet window.
 const MAX_SNIPPET_LINES: usize = 30;
@@ -43,20 +43,19 @@ const MAX_WINDOW_TOKENS: usize = 200;
 /// first hit is preserved regardless, and every other snippet is
 /// charged against the remaining budget as described above.
 pub fn select(results: &[SearchResult], query: &str, token_budget: usize) -> Vec<SearchResult> {
-    select_limited(results, query, token_budget, usize::MAX)
+    let focus = Focus::new(query);
+    let candidates: Vec<_> = results.iter().map(|hit| (hit, &focus)).collect();
+    select_limited(&candidates, token_budget, usize::MAX)
 }
 
 pub(crate) fn select_limited(
-    results: &[SearchResult],
-    query: &str,
+    results: &[(&SearchResult, &Focus)],
     token_budget: usize,
     limit: usize,
 ) -> Vec<SearchResult> {
     if results.is_empty() {
         return Vec::new();
     }
-    let terms = query_terms(query);
-    let phrase = normalized_query(query);
 
     // Give a new file a two-position advantage, not an unconditional
     // veto over nearby supporting evidence in the same file.
@@ -64,7 +63,7 @@ pub(crate) fn select_limited(
     let mut priority: Vec<_> = results
         .iter()
         .enumerate()
-        .map(|(idx, hit)| {
+        .map(|(idx, (hit, _))| {
             let repeated = !seen_files.insert(hit.file.as_str());
             (hit.tier, idx + if repeated { 2 } else { 0 }, idx)
         })
@@ -79,7 +78,7 @@ pub(crate) fn select_limited(
         if taken.len() >= limit {
             break;
         }
-        let result = &results[idx];
+        let (result, focus) = results[idx];
         let is_first = idx == 0;
 
         let content = result.content.as_deref().unwrap_or_default();
@@ -95,7 +94,7 @@ pub(crate) fn select_limited(
         }
         let lines: Vec<_> = content.lines().collect();
 
-        let anchor = anchor_line(&lines, &terms, &phrase);
+        let anchor = focus.anchor(&lines, result, if token_budget == 0 { 1 } else { 5 });
         let min_lines = if token_budget == 0 {
             1
         } else {
@@ -111,7 +110,12 @@ pub(crate) fn select_limited(
             trimmed = trim_result(
                 result,
                 &lines,
-                window_range(&lines, anchor, remaining.saturating_mul(4), 1),
+                window_range(
+                    &lines,
+                    focus.anchor(&lines, result, 1),
+                    remaining.saturating_mul(4),
+                    1,
+                ),
             );
             cost = estimate_tokens(trimmed.content.as_deref().unwrap_or_default());
             if cost > remaining && token_budget > 0 {
@@ -120,11 +124,7 @@ pub(crate) fn select_limited(
                 }
                 let line = trimmed.content.as_deref().unwrap();
                 let cap = remaining.saturating_mul(4);
-                let lower = line.to_ascii_lowercase();
-                let pos = lower
-                    .find(query.trim().to_ascii_lowercase().as_str())
-                    .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min())
-                    .unwrap_or(0);
+                let pos = focus.first_match(line);
                 let skip = line[..pos]
                     .chars()
                     .count()
@@ -150,50 +150,6 @@ pub(crate) fn select_limited(
 /// Approximate token count: ~4 chars per token (same as `context`).
 fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
-}
-
-/// Query terms, split camelCase/snake_case aware. Single characters are
-/// dropped: they match nearly everywhere and cannot centre a window.
-fn query_terms(query: &str) -> HashSet<String> {
-    tokenize::extract_terms(query)
-        .into_iter()
-        .filter(|term| term.len() >= 2)
-        .collect()
-}
-
-/// Whitespace-normalised lowercase query, for phrase-match detection.
-fn normalized_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-/// Line with the most distinct query terms, preferring a line containing
-/// the whole query phrase; earliest line wins ties. No match anchors on
-/// the first line.
-fn anchor_line(lines: &[&str], terms: &HashSet<String>, phrase: &str) -> usize {
-    let mut best = 0;
-    let mut best_key = (false, 0usize);
-    for (idx, line) in lines.iter().enumerate() {
-        let distinct = tokenize::extract_terms(line)
-            .iter()
-            .filter(|term| terms.contains(term.as_str()))
-            .count();
-        let key = (
-            !phrase.is_empty() && line.to_lowercase().contains(phrase),
-            distinct,
-        );
-        if key > best_key {
-            best = idx;
-            best_key = key;
-            if key.0 && !terms.is_empty() && distinct == terms.len() {
-                break; // A phrase match covering every term cannot be beaten.
-            }
-        }
-    }
-    best
 }
 
 /// Grow a window from `anchor`, alternating one line below and one above,
@@ -224,7 +180,15 @@ fn window_range(
         }
         let grow_down = below && (!above || (end - start) % 2 == 0);
         let next = if grow_down { end + 1 } else { start - 1 };
-        let added = 1 + lines[next].chars().count();
+        // Count the original separator (LF or CRLF) in the source budget.
+        let (left, right) = if grow_down {
+            (end, next)
+        } else {
+            (next, start)
+        };
+        let separator =
+            lines[right].as_ptr() as usize - lines[left].as_ptr() as usize - lines[left].len();
+        let added = separator + lines[next].chars().count();
         if count >= min_lines && chars + added > char_budget {
             break;
         }
@@ -335,6 +299,34 @@ mod tests {
     #[test]
     fn empty_input_returns_empty() {
         assert!(select(&[], "needle", 100).is_empty());
+    }
+
+    #[test]
+    fn preview_pairs_explanation_with_final_action_instead_of_docstring() {
+        let content = "def run():\n    \"\"\"Retries pending tasks after shutdown.\"\"\"\n    setup()\n    prepare()\n    poll()\n    wait()\n    # Retry each task\n    # before leaving\n    # the loop.\n    dispatch()";
+        let result = hit("worker.py", 1, 10, content, 1.0);
+        let focus = Focus::new("retry tasks after shutdown");
+        assert_eq!(focus.preview_start(content, &result, 5), 5);
+        assert_eq!(focus.preview_start(content, &result, 1), 6);
+        let exact = Focus::new("pending tasks");
+        assert_eq!(exact.preview_start(content, &result, 1), 1);
+    }
+
+    #[test]
+    fn tiny_budget_clips_one_matching_line_with_original_byte_position() {
+        let content = format!(
+            "fn run() {{\r\n{}needle{}\r\n}}",
+            "λ".repeat(90),
+            "x".repeat(90)
+        );
+        let mut result = hit("lib.rs", 21, 23, &content, 1.0);
+        result.start_byte = Some(70);
+        let out = select(&[result], "needle", 4);
+        let excerpt = out[0].content.as_deref().unwrap();
+        assert_eq!((out[0].line, out[0].end_line), (22, 22));
+        assert_eq!(excerpt.chars().count(), 16);
+        assert!(excerpt.contains("needle"));
+        assert_eq!(out[0].start_byte, Some(70 + content.find(excerpt).unwrap()));
     }
 
     #[test]

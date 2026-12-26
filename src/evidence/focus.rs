@@ -1,0 +1,187 @@
+//! Locate the same source evidence for short previews and budgeted excerpts.
+use std::collections::HashMap;
+
+use crate::synonyms::{QueryTerms, singular};
+use crate::tokenize;
+use crate::types::SearchResult;
+
+/// Each query word gets one bit, shared by its spelling variants. Repeated
+/// identifiers and broad synonym groups cannot win by frequency alone.
+pub(crate) struct Focus {
+    phrase: String,
+    words: HashMap<String, u64>,
+    aliases: HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct Line {
+    words: u64,
+    aliases: u64,
+    body: bool,
+    comment: bool,
+    action: bool,
+}
+
+impl Focus {
+    pub fn new(query: &str) -> Self {
+        let phrase = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let terms = QueryTerms::new(query);
+        let mut words = HashMap::new();
+        let mut aliases = HashMap::new();
+        for term in tokenize::extract_terms(query) {
+            if words.len() >= 64 {
+                break;
+            }
+            const FILLER: &[&str] = &[
+                "a", "an", "the", "how", "which", "what", "when", "where", "why", "does", "do",
+                "are", "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by",
+                "with",
+            ];
+            if term.len() < 2 || (terms.is_task() && FILLER.contains(&term.as_str())) {
+                continue;
+            }
+            let key = singular(&term).unwrap_or_else(|| term.clone());
+            let mask = 1u64 << words.len();
+            let mask = *words.entry(key).or_insert(mask);
+            if let Some(forms) = terms.forms().find(|forms| forms[0] == term) {
+                for alias in &forms[1..] {
+                    aliases.entry(alias.clone()).or_insert(mask);
+                }
+            }
+            if term.len() > 4 && term.is_ascii() {
+                for suffix in ["ly", "ed", "ing"] {
+                    if let Some(base) = term.strip_suffix(suffix)
+                        && base.len() >= 3
+                    {
+                        aliases.entry(base.to_owned()).or_insert(mask);
+                    }
+                }
+            }
+        }
+        Self {
+            phrase,
+            words,
+            aliases,
+        }
+    }
+
+    pub fn first_match(&self, line: &str) -> usize {
+        let lower = line.to_ascii_lowercase();
+        lower
+            .find(&self.phrase)
+            .or_else(|| self.words.keys().filter_map(|t| lower.find(t)).min())
+            .unwrap_or(0)
+    }
+
+    pub fn preview_start(&self, content: &str, hit: &SearchResult, limit: usize) -> usize {
+        let lines: Vec<_> = content.lines().collect();
+        if lines.len() <= limit || limit == 0 {
+            return 0;
+        }
+        let anchor = self.anchor(&lines, hit, limit);
+        anchor.saturating_sub(limit / 2).min(lines.len() - limit)
+    }
+
+    pub fn anchor(&self, lines: &[&str], hit: &SearchResult, width: usize) -> usize {
+        if lines.is_empty() || self.phrase.is_empty() {
+            return 0;
+        }
+        let code = matches!(hit.block_type.as_str(), "function" | "method" | "class");
+        let python = code && hit.file.ends_with(".py");
+        let mut quote = None;
+        let mut signature = code;
+        let mut signals = Vec::with_capacity(lines.len());
+        for (idx, line) in lines.iter().enumerate() {
+            if line.to_lowercase().contains(&self.phrase) {
+                return idx;
+            }
+            let text = line.trim();
+            let delimiter = if python {
+                ["\"\"\"", "'''"].into_iter().find(|q| text.starts_with(q))
+            } else {
+                None
+            };
+            let body = !signature && quote.is_none() && delimiter.is_none();
+            if let Some(q) = quote {
+                if text.contains(q) {
+                    quote = None;
+                }
+            } else if let Some(q) = delimiter
+                && !text[q.len()..].contains(q)
+            {
+                quote = Some(q);
+            }
+            if signature
+                && (text.contains('{') || text.ends_with(':') || !text.ends_with(['(', ',']))
+            {
+                signature = false;
+            }
+            let comment = code && (text.starts_with("//") || (python && text.starts_with('#')));
+            let mut signal = Line {
+                body,
+                comment,
+                action: body && !comment && !text.is_empty(),
+                ..Line::default()
+            };
+            for term in tokenize::extract_terms(line) {
+                let base = singular(&term);
+                if let Some(mask) = self.words.get(base.as_ref().unwrap_or(&term)) {
+                    signal.words |= mask;
+                } else if let Some(mask) = self.aliases.get(&term) {
+                    signal.aliases |= mask;
+                }
+            }
+            signals.push(signal);
+        }
+        // Rank compact neighborhoods rather than isolated lines. A nearby
+        // comment can explain a branch; a docstring alone is weaker than
+        // corroboration in the implementation.
+        let width = width.clamp(1, 5).min(lines.len());
+        let mut best = (0, 0, 0, 0, 0);
+        let mut anchor = 0;
+        for (start, region) in signals.windows(width).enumerate() {
+            let center = &region[width / 2];
+            let mut words = 0u64;
+            let mut body = 0u64;
+            let mut aliases = 0u64;
+            for line in region {
+                words |= line.words;
+                if line.body {
+                    body |= line.words | line.aliases;
+                }
+                aliases |= line.aliases;
+            }
+            // Prefer the explanation followed by the action over the
+            // same words at the very end of a preview. A lone match in
+            // a comment is not corroboration.
+            // At the end of a block the last full window may need a
+            // little context before the first matching comment.
+            let explanation = region.iter().position(|line| line.words != 0).filter(|&i| {
+                region[i].comment
+                    && body.count_ones() >= 2
+                    && region[i + 1..].iter().any(|line| line.action)
+            });
+            // A body match is worth six for a literal, five for an alias.
+            // An explanation can break a tie with one extra literal.
+            let score = (
+                2 * words.count_ones()
+                    + 4 * body.count_ones()
+                    + (aliases & !words).count_ones()
+                    + 6 * u32::from(explanation.is_some()),
+                explanation.map_or(0, |i| region[i].words.count_ones()),
+                explanation.map_or(0, |i| width - i),
+                center.words.count_ones(),
+                center.aliases.count_ones(),
+            );
+            if score > best {
+                best = score;
+                anchor = start + width / 2;
+            }
+        }
+        anchor
+    }
+}

@@ -133,12 +133,7 @@ fn print_default(
     let style = output_style(color);
     let mut out = io::stdout().lock();
 
-    let preview_terms = preview_query.map_or_else(HashSet::new, |query| {
-        crate::tokenize::extract_terms(query)
-            .into_iter()
-            .filter(|term| term.len() >= 3)
-            .collect()
-    });
+    let focus = preview_query.map(crate::evidence::Focus::new);
     let highlight_terms = highlight_query.filter(|_| color).map(query_highlight_terms);
     let path_style = style(Style::new().cyan());
     let line_style = style(Style::new().yellow());
@@ -147,9 +142,10 @@ fn print_default(
 
     for r in results {
         let preview = r.content.as_deref().filter(|_| context_lines > 0);
-        let start = preview.map_or(0, |content| {
-            preview_start(content, context_lines, &preview_terms)
-        });
+        let start = match (preview, &focus) {
+            (Some(content), Some(focus)) => focus.preview_start(content, r, context_lines),
+            _ => 0,
+        };
         write!(
             out,
             "{}:{} {} {}",
@@ -175,37 +171,6 @@ fn print_default(
         }
     }
     Ok(())
-}
-
-/// Center on the line with the most distinct query terms, preferring an
-/// earlier line on ties. No direct match means a preview from the block start.
-fn preview_start(content: &str, limit: usize, terms: &HashSet<String>) -> usize {
-    if terms.is_empty() {
-        return 0;
-    }
-    let line_count = content.lines().count();
-    if line_count <= limit {
-        return 0;
-    }
-    let mut best_line = 0;
-    let mut best_matches = 0;
-    for (index, line) in content.lines().enumerate() {
-        let matches = crate::tokenize::extract_terms(line)
-            .iter()
-            .filter(|term| terms.contains(*term))
-            .count();
-        if matches > best_matches {
-            best_line = index;
-            best_matches = matches;
-            if matches == terms.len() {
-                break;
-            }
-        }
-    }
-    if best_line < limit {
-        return 0;
-    }
-    best_line.saturating_sub(limit / 2).min(line_count - limit)
 }
 
 fn query_highlight_terms(query: &str) -> HashSet<String> {
