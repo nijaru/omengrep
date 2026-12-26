@@ -14,10 +14,14 @@
 //! - Identity: the weights file hash + tokenizer hash + dims are pinned in
 //!   the index manifest; a mismatch forces a rebuild (no vector-space mixing).
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
-use tokenizers::Tokenizer;
+use anyhow::{Context, Result, bail};
+use tokenizers::{
+    DecoderWrapper, NormalizerWrapper, PostProcessorWrapper, PreTokenizerWrapper, Tokenizer,
+    TokenizerImpl, models::wordpiece::WordPiece,
+};
 
 use crate::model::Embedder;
 
@@ -26,6 +30,10 @@ pub const DEFAULT_REPO: &str = "minishlab/potion-code-16M-v2";
 const DEFAULT_REVISION: &str = "e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b";
 const MODEL_FILES: [&str; 3] = ["model.safetensors", "tokenizer.json", "config.json"];
 
+// Only this exact tokenizer can use the precomputed vocabulary facts below.
+const DEFAULT_TOKENIZER_HASH: &str =
+    "1879a46ba0383884393658bbcf7bcf7e7d20e2863245f66f1daa92b97a8a6444";
+
 /// Reference default (model2vec DEFAULT_MAX_LENGTH).
 const MAX_LENGTH: usize = 512;
 
@@ -33,8 +41,9 @@ pub struct PotionEmbedder {
     id: String,
     dims: usize,
     tokenizer: Tokenizer,
-    /// (vocab_size, dims) row-major.
-    embeddings: Vec<f32>,
+    /// Original safetensors bytes and the range of the row-major F16 table.
+    weights: Vec<u8>,
+    embeddings: Range<usize>,
     vocab_size: usize,
     unk_token_id: Option<u32>,
     median_token_length: usize,
@@ -48,47 +57,44 @@ impl PotionEmbedder {
         let tokenizer_path = dir.join("tokenizer.json");
         let config_path = dir.join("config.json");
 
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow!("loading tokenizer {}: {e}", tokenizer_path.display()))?;
+        let tokenizer_json = std::fs::read_to_string(&tokenizer_path)
+            .with_context(|| format!("reading {}", tokenizer_path.display()))?;
+        let tokenizer_hash = blake3::hash(tokenizer_json.as_bytes()).to_hex();
+        // Parse the vocabulary while reading and hashing the weights.
+        let (tokenizer, weights) = rayon::join(
+            || load_tokenizer(&tokenizer_json, tokenizer_hash.as_str()),
+            || read_weights(&model_path),
+        );
+        let (tokenizer, vocab_len, median_token_length) =
+            tokenizer.with_context(|| format!("loading tokenizer {}", tokenizer_path.display()))?;
+        let unk_token_id = tokenizer.token_to_id("[UNK]");
 
         // Vectors: F16 [vocab, dims] from safetensors.
-        let raw = std::fs::read(&model_path)
-            .with_context(|| format!("reading {}", model_path.display()))?;
-        let st = safetensors::SafeTensors::deserialize(&raw)
+        let (raw, model_hash) =
+            weights.with_context(|| format!("reading {}", model_path.display()))?;
+        let (_, metadata) = safetensors::SafeTensors::read_metadata(&raw)
             .with_context(|| format!("parsing {}", model_path.display()))?;
-        let tensor = st
-            .tensor("embeddings")
-            .map_err(|e| anyhow!("no 'embeddings' tensor: {e}"))?;
+        let tensor = metadata
+            .info("embeddings")
+            .context("no 'embeddings' tensor")?;
         anyhow::ensure!(
-            tensor.dtype() == safetensors::Dtype::F16,
+            tensor.dtype == safetensors::Dtype::F16,
             "expected F16 embeddings"
         );
-        let shape = tensor.shape();
+        let shape = &tensor.shape;
         anyhow::ensure!(shape.len() == 2, "expected 2-D embeddings, got {shape:?}");
         let (vocab_size, dims) = (shape[0], shape[1]);
-        let f16 = tensor
-            .data()
-            .chunks_exact(2)
-            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect::<Vec<f32>>();
-        anyhow::ensure!(
-            f16.len() == vocab_size * dims,
-            "embedding count {} != {vocab_size}x{dims}",
-            f16.len()
-        );
+        // read_metadata validates tensor sizes and offsets relative to the data section.
+        let base = raw.len() - metadata.data_len();
+        let (start, end) = tensor.data_offsets;
+        let embeddings = base + start..base + end;
 
-        // Tokenizer facts.
-        let vocab_len = tokenizer.get_vocab_size(true);
         if vocab_len != vocab_size {
             bail!(
                 "tokenizer vocab ({vocab_len}) != embedding rows ({vocab_size}) — \
                  wrong tokenizer for these weights"
             );
         }
-        let unk_token_id = tokenizer.get_vocab(true).get("[UNK]").copied();
-        let tokens = tokenizer.get_vocab(true);
-        let lengths: Vec<usize> = tokens.keys().map(|t: &String| t.len()).collect();
-        let median_token_length = median(&mut lengths.clone()).clamp(1, 8);
 
         // The index compares dot products as cosines, so this backend
         // accepts only normalized models. A config change must not
@@ -103,18 +109,15 @@ impl PotionEmbedder {
         // Identity pins weights + tokenizer bytes.
         let id = format!(
             "{DEFAULT_REPO}@{model_hash}@{tokenizer_hash}",
-            model_hash = blake3_12(&raw),
-            tokenizer_hash = blake3_12(
-                &std::fs::read(&tokenizer_path)
-                    .with_context(|| format!("reading {}", tokenizer_path.display()))?
-            ),
+            tokenizer_hash = &tokenizer_hash[..12],
         );
 
         Ok(Self {
             id,
             dims,
             tokenizer,
-            embeddings: f16,
+            weights: raw,
+            embeddings,
             vocab_size,
             unk_token_id,
             median_token_length,
@@ -162,10 +165,12 @@ impl PotionEmbedder {
         if ids.is_empty() {
             return out;
         }
+        let (table, _) = self.weights[self.embeddings.clone()].as_chunks::<2>();
         for &id in ids {
-            let row = &self.embeddings[id as usize * self.dims..(id as usize + 1) * self.dims];
-            for (o, &v) in out.iter_mut().zip(row) {
-                *o += v;
+            let start = id as usize * self.dims;
+            let row = &table[start..start + self.dims];
+            for (o, &bytes) in out.iter_mut().zip(row) {
+                *o += half::f16::from_le_bytes(bytes).to_f32();
             }
         }
         for o in &mut out {
@@ -207,8 +212,35 @@ impl PotionEmbedder {
     }
 }
 
-fn blake3_12(data: &[u8]) -> String {
-    blake3::hash(data).to_hex()[..12].to_string()
+fn load_tokenizer(json: &str, hash: &str) -> Result<(Tokenizer, usize, usize)> {
+    if hash == DEFAULT_TOKENIZER_HASH {
+        // Deserialize directly into WordPiece: ModelWrapper otherwise builds an
+        // intermediate JSON tree for the entire vocabulary.
+        type PotionTokenizer = TokenizerImpl<
+            WordPiece,
+            NormalizerWrapper,
+            PreTokenizerWrapper,
+            PostProcessorWrapper,
+            DecoderWrapper,
+        >;
+        let tokenizer = serde_json::from_str::<PotionTokenizer>(json)?;
+        // Both added tokens already occur in the base vocabulary. Counting
+        // with added tokens would clone the entire map in tokenizers 0.23.1.
+        let len = tokenizer.get_vocab_size(false);
+        const MEDIAN_TOKEN_BYTES: usize = 7;
+        return Ok((tokenizer.into(), len, MEDIAN_TOKEN_BYTES));
+    }
+
+    let tokenizer = serde_json::from_str::<Tokenizer>(json)?;
+    let vocab = tokenizer.get_vocab(true);
+    let mut lengths: Vec<_> = vocab.keys().map(String::len).collect();
+    Ok((tokenizer, vocab.len(), median(&mut lengths).clamp(1, 8)))
+}
+
+fn read_weights(path: &Path) -> std::io::Result<(Vec<u8>, String)> {
+    let raw = std::fs::read(path)?;
+    let hash = blake3::hash(&raw).to_hex()[..12].to_string();
+    Ok((raw, hash))
 }
 
 fn median(sorted: &mut [usize]) -> usize {
@@ -260,6 +292,52 @@ fn download_default_model() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pools_only_the_embedding_tensor() -> Result<()> {
+        use safetensors::tensor::{Dtype, TensorView, serialize};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        std::fs::write(path.join("config.json"), r#"{"normalize":true}"#)?;
+        std::fs::write(
+            path.join("tokenizer.json"),
+            r#"{
+            "model":{"type":"WordLevel","vocab":{"[UNK]":0,"one":1,"two":2},"unk_token":"[UNK]"}
+        }"#,
+        )?;
+        let bytes: Vec<_> = [0.0, 0.0, 1.0, -2.0, 0.5, 4.0]
+            .into_iter()
+            .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let prefix = TensorView::new(Dtype::F32, vec![1], &[0; 4])?;
+        let table = TensorView::new(Dtype::F16, vec![3, 2], &bytes)?;
+        let weights = serialize([("bias", prefix), ("embeddings", table)], None)?;
+        std::fs::write(path.join("model.safetensors"), weights)?;
+
+        let model = PotionEmbedder::load_dir(path)?;
+        assert_eq!(model.median_token_length, 3);
+        assert_eq!(model.mean_pool(&[2, 1, 2]), [2.0 / 3.0, 2.0]);
+        assert_eq!(model.embed_one("missing"), [0.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the cached default Potion snapshot"]
+    fn pinned_tokenizer_matches_generic_loader() -> Result<()> {
+        let dir = default_model_cached().expect("missing default Potion snapshot");
+        let json = std::fs::read_to_string(dir.join("tokenizer.json"))?;
+        let hash = blake3::hash(json.as_bytes()).to_hex();
+        assert_eq!(hash.as_str(), DEFAULT_TOKENIZER_HASH);
+        let (fast, count, median) = load_tokenizer(&json, hash.as_str())?;
+        let (generic, expected_count, expected_median) = load_tokenizer(&json, "")?;
+        assert_eq!((count, median), (expected_count, expected_median));
+        assert_eq!(
+            fast.to_string(false).unwrap(),
+            generic.to_string(false).unwrap()
+        );
+        Ok(())
+    }
 
     #[test]
     fn median_sane() {
