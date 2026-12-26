@@ -31,8 +31,12 @@ impl<'a> Scope<'a> {
     }
 
     pub(crate) fn select_blocks(&self, include_content: bool) -> (String, Vec<String>) {
-        let content = if include_content { "content" } else { "NULL" };
-        let select = format!("SELECT id, file, name, {content} FROM blocks WHERE");
+        let columns = if include_content {
+            "id, file, name, content"
+        } else {
+            "id, file"
+        };
+        let select = format!("SELECT {columns} FROM blocks WHERE");
         match *self {
             Self::All => (format!("{select} 1"), Vec::new()),
             Self::File(path) => (format!("{select} file = ?1"), vec![path.to_string()]),

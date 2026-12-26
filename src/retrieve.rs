@@ -263,11 +263,11 @@ impl Candidates {
         } else {
             let (sql, args) = scope.select_blocks(filters.regex.is_some());
             let mut ids = HashSet::new();
+            let filtered = !filters.is_empty();
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
             while let Some(row) = rows.next()? {
-                let file = Path::new(row.get_ref(1)?.as_str()?);
-                if !filters.matches_file(file) {
+                if filtered && !filters.matches_file(Path::new(row.get_ref(1)?.as_str()?)) {
                     continue;
                 }
                 if let Some(regex) = &filters.regex
@@ -281,6 +281,19 @@ impl Candidates {
             Some(ids)
         };
         Ok(Self { only, except })
+    }
+
+    // Files tend to occupy adjacent rowids after a build. Let FTS skip
+    // postings outside their span; updates and filters can leave gaps,
+    // so membership is still checked before applying the result limit.
+    fn fts_bounds(&self, table: &str) -> String {
+        let Some(ids) = &self.only else {
+            return String::new();
+        };
+        let (Some(lo), Some(hi)) = (ids.iter().min(), ids.iter().max()) else {
+            return String::new();
+        };
+        format!("AND {table}.rowid BETWEEN {lo} AND {hi}")
     }
 
     fn unrestricted(&self) -> bool {
@@ -323,9 +336,10 @@ fn exact_definitions(
     };
     let sql = format!(
         "SELECT b.id, b.file FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
-         WHERE {table} MATCH ?1 AND b.name = ?2
+         WHERE {table} MATCH ?1 {} AND b.name = ?2
            AND b.block_type IN ('function', 'class', 'method')
-         ORDER BY b.file, b.start_line, b.id"
+         ORDER BY b.file, b.start_line, b.id",
+        eligible.fts_bounds(table)
     );
     // Keep the exact tier intact, but do not let an alphabetically
     // earlier fixture consume the limit before a live definition.
@@ -415,7 +429,8 @@ fn fts_search(
     }
     let sql = format!(
         "SELECT rowid, bm25({table}) AS score FROM {table}
-                       WHERE {table} MATCH ?1 ORDER BY score, rowid LIMIT ?2"
+                       WHERE {table} MATCH ?1 {} ORDER BY score, rowid LIMIT ?2",
+        eligible.fts_bounds(table)
     );
     let limit = if eligible.unrestricted() {
         k as i64
@@ -573,6 +588,26 @@ mod tests {
             },
         )?;
         assert_eq!(scoped, all[2..]);
+
+        // Above the individual-probe cutoff, a hole inside the span must
+        // not consume the limit, even when it outranks every eligible row.
+        let broad = Candidates {
+            only: Some((2..=80).filter(|&id| id != 3).collect()),
+            except: None,
+        };
+        conn.execute("INSERT INTO terms(rowid, text) VALUES (5, 'needle')", [])?;
+        let complete = fts_search(
+            &conn,
+            "terms",
+            "needle",
+            4,
+            &Candidates {
+                only: None,
+                except: None,
+            },
+        )?;
+        let hits = fts_search(&conn, "terms", "needle", 2, &broad)?;
+        assert_eq!(hits, [complete[1], complete[3]]);
         Ok(())
     }
 
