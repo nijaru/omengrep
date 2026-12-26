@@ -23,6 +23,9 @@ static SYNONYMS: &[(&str, &[&str])] = &[
         &["auth", "authenticate", "signin", "session", "credential"],
     ),
     ("logout", &["signout", "session", "invalidate", "revoke"]),
+    ("signin", &["login"]),
+    ("signout", &["logout"]),
+    ("signup", &["register"]),
     ("token", &["auth", "jwt", "session", "credential", "bearer"]),
     ("session", &["auth", "token", "cookie", "state"]),
     (
@@ -121,6 +124,7 @@ static SYNONYMS: &[(&str, &[&str])] = &[
         "config",
         &["settings", "options", "params", "env", "configuration"],
     ),
+    ("setup", &["init", "initialize", "configure"]),
     ("settings", &["config", "options", "params", "env"]),
     ("env", &["config", "environment", "settings", "vars"]),
     ("flag", &["option", "config", "feature", "toggle"]),
@@ -301,10 +305,11 @@ fn vocabulary(word: &str, task: bool) -> Option<(&'static str, &'static [&'stati
         })
 }
 
-/// Keep the original spelling for FTS. Only multi-word queries get
-/// inflections; a bare identifier should retain its literal meaning.
+/// Keep the normalized query separate from BM25 expansions. A bare
+/// identifier keeps its original spelling.
 pub(crate) struct QueryTerms<'a> {
-    pub original: &'a str,
+    pub semantic: std::borrow::Cow<'a, str>,
+    pub compounds: Vec<String>,
     pub text: String,
     groups: Vec<Vec<String>>,
 }
@@ -312,7 +317,8 @@ pub(crate) struct QueryTerms<'a> {
 pub(crate) fn is_filler(word: &str) -> bool {
     const FILLER: &[&str] = &[
         "a", "an", "the", "how", "which", "what", "when", "where", "why", "does", "do", "are",
-        "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by", "with",
+        "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by", "with", "i",
+        "my", "our", "we", "can", "could", "would", "should", "who", "there",
     ];
 
     FILLER.contains(&word.to_ascii_lowercase().as_str())
@@ -330,12 +336,67 @@ pub(crate) fn singular(word: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+// Join only adjacent words with an established meaning in our vocabulary.
+// "sign out" must not expand "sign" to hash, signature and certificate.
+// Preserve the spaced form for prose and split identifiers.
+fn join_compounds(query: &str) -> (std::borrow::Cow<'_, str>, Vec<String>) {
+    if !(2..=24).contains(&query.split_whitespace().take(25).count()) {
+        return (query.into(), Vec::new());
+    }
+    let mut words = query.split_whitespace().peekable();
+    let mut compounds = Vec::new();
+    let mut normalized = String::new();
+    while let Some(word) = words.next() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        if let Some(next) = words.peek()
+            && word.len() >= 2
+            && !is_filler(word)
+        {
+            let next = next.trim_end_matches(['?', '.', '!', ',']);
+            let joined = format!("{word}{next}").to_ascii_lowercase();
+            if next.len() >= 2
+                && SYNONYMS
+                    .iter()
+                    .any(|(key, aliases)| *key == joined || aliases.contains(&joined.as_str()))
+            {
+                compounds.push(format!("{word} {next}"));
+                normalized.push_str(&joined);
+                words.next();
+                continue;
+            }
+        }
+        normalized.push_str(word);
+    }
+    if compounds.is_empty() {
+        (query.into(), compounds)
+    } else {
+        (normalized.into(), compounds)
+    }
+}
+
 impl<'a> QueryTerms<'a> {
     pub fn new(query: &'a str) -> Self {
         use std::collections::HashSet;
-        let mut text = crate::tokenize::split_identifiers(query);
+        let (semantic, compounds) = join_compounds(query);
+        let mut text = crate::tokenize::split_identifiers(&semantic);
         let terms = crate::tokenize::extract_terms(&text);
         let task = query.split_whitespace().nth(1).is_some() && (2..=24).contains(&terms.len());
+        // BM25 ORs every word. Question scaffolding alone isn't evidence,
+        // but it still belongs in the embedding and literal-only queries.
+        if task {
+            let filtered = text
+                .split_whitespace()
+                .filter(|word| {
+                    !is_filler(word.trim_matches(|c: char| c.is_ascii_punctuation() && c != '_'))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !filtered.is_empty() {
+                text = filtered;
+            }
+        }
         let mut seen: HashSet<_> = terms.iter().cloned().collect();
         let mut groups = Vec::new();
         for term in terms {
@@ -371,7 +432,8 @@ impl<'a> QueryTerms<'a> {
             }
         }
         Self {
-            original: query,
+            semantic,
+            compounds,
             text,
             groups,
         }
@@ -480,6 +542,21 @@ mod tests {
     use super::*;
     fn expand_query(query: &str) -> String {
         QueryTerms::new(query).text
+    }
+
+    #[test]
+    fn resolve_compounds_before_expanding_individual_words() {
+        let terms = QueryTerms::new("How do I SIGN OUT?");
+        assert_eq!(terms.semantic, "How do I signout");
+        assert_eq!(terms.compounds, ["SIGN OUT"]);
+        assert_eq!(terms.text, "signout logout");
+        assert_eq!(QueryTerms::new("set up").semantic, "setup");
+        assert_eq!(QueryTerms::new("sign a token").semantic, "sign a token");
+        assert_eq!(QueryTerms::new("sign_out").semantic, "sign_out");
+        assert!(expand_query("sign a token").contains("signature"));
+        assert_eq!(expand_query("where"), "where");
+        assert_eq!(expand_query("to be or not"), "be not");
+        assert_eq!(expand_query("as is"), "as is");
     }
 
     #[test]

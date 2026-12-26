@@ -34,7 +34,7 @@ impl Focus {
         let mut words = HashMap::new();
         let mut aliases = HashMap::new();
         let mut stems = HashMap::new();
-        for term in tokenize::extract_terms(query) {
+        for term in tokenize::extract_terms(&terms.semantic) {
             if words.len() >= 64 {
                 break;
             }

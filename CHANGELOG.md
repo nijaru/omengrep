@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recognize phrases like `sign out` and `look up` before expanding individual words, reduce matches from question words alone, and favor files named for the requested subsystem.
+
 - Search multiple files and directories together, read stdin with `-`, and filter with repeated `-g` globs. `--hidden` and `--no-ignore` use temporary indexes.
 - Moved indexes to the user cache. `og status` shows the location; `OG_CACHE_DIR` overrides it. Existing `.og/` directories are ignored and left untouched.
 - Reduced semantic startup work by keeping model weights in half precision and loading the pinned tokenizer directly.

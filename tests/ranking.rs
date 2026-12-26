@@ -78,6 +78,33 @@ fn task_vocabulary_finds_compound_symbols_without_a_model() {
 }
 
 #[test]
+fn questions_match_the_action_not_just_the_question_words() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("account.rs"),
+        "fn logout() {}\nfn login() {}\nfn sign_up() {}\nfn check_signature() { hash(); }\nfn log_request() { trace(); }").unwrap();
+    fs::write(root.join("guide.txt"), "How do I check the weather?").unwrap();
+    for (query, expected) in [
+        ("how do I sign out?", "logout"),
+        ("log in", "login"),
+        ("how can I sign up", "sign_up"),
+        ("log_request", "log_request"),
+    ] {
+        let results = run(root, &[query, "--no-semantic"], 0);
+        assert_eq!(results[0]["name"], expected, "{query}");
+        assert!(
+            !results
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["file"] == "guide.txt")
+        );
+    }
+    run(root, &["how do I repair a bicycle", "--no-semantic"], 1);
+    run(root, &["how", "--no-semantic"], 0);
+}
+
+#[test]
 fn live_code_outranks_fixture_copies_before_limiting() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -142,6 +169,16 @@ fn adjacent_terms_surface_an_explanation_over_repeated_isolated_words() {
         0,
     );
     assert_eq!(hits[0]["name"], "recover");
+}
+
+#[test]
+fn literal_subsystem_name_breaks_a_tie_between_identical_implementations() {
+    let tmp = tempdir().unwrap();
+    for name in ["alpha.rs", "ledger.rs"] {
+        fs::write(tmp.path().join(name), "fn persist() { commit_entry(); }").unwrap();
+    }
+    let hits = run(tmp.path(), &["ledger entry", "--no-semantic", "-n", "1"], 0);
+    assert_eq!(hits[0]["file"], "ledger.rs");
 }
 
 #[test]

@@ -128,9 +128,11 @@ pub(crate) fn search_with_signal(
     // first page of RRF results when it uses different vocabulary.
     let depth = k.max(if terms.is_task() { 64 } else { 32 });
     let bm25_hits = bm25_search(conn, &terms.text, pool, &eligible)?;
-    let trigram_hits = trigram_search(conn, query, pool, &eligible)?;
+    let trigram_hits = trigram_search(conn, &terms.semantic, pool, &eligible)?;
     let vector_hits = if with_semantic {
-        index.rank_vectors(query, pool, terms.is_task(), |id| eligible.contains(id))?
+        index.rank_vectors(&terms.semantic, pool, terms.is_task(), |id| {
+            eligible.contains(id)
+        })?
     } else {
         Vec::new()
     };
@@ -139,7 +141,7 @@ pub(crate) fn search_with_signal(
     // buried beneath documents repeating its individual words. Use only
     // original neighbors, never pairs manufactured by query expansion.
     let mut channels = vec![(1.0, bm25_hits), (0.7, trigram_hits)];
-    if terms.is_task() {
+    if terms.is_task() || !terms.compounds.is_empty() {
         let words: Vec<_> = query
             .split_whitespace()
             .take(24)
@@ -152,6 +154,7 @@ pub(crate) fn search_with_signal(
                     .all(|word| word.len() >= 4 && !crate::synonyms::is_filler(word))
             })
             .map(|pair| fts_quote(&pair.join(" ")))
+            .chain(terms.compounds.iter().map(|phrase| fts_quote(phrase)))
             .collect::<Vec<_>>();
         if !pairs.is_empty() {
             let phrases = fts_search(conn, "block_fts", &pairs.join(" OR "), pool, &eligible)?;

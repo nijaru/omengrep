@@ -21,7 +21,7 @@ pub(crate) fn boost_results(
     terms: &crate::synonyms::QueryTerms<'_>,
     semantic: &HashMap<i64, f32>,
 ) {
-    let query = terms.original;
+    let query = terms.semantic.as_ref();
     if results.is_empty() || query.is_empty() {
         return;
     }
@@ -164,16 +164,22 @@ pub(crate) fn boost_results(
         {
             boost *= 2.5;
         }
-        // A compound filename can identify the subsystem even when
-        // individual methods have generic names.
+        // A filename can identify the subsystem even when individual
+        // methods have generic names. A single word must match literally.
         if !is_code_query
             && terms.is_task()
             && let Some(stem) = std::path::Path::new(&r.file)
                 .file_stem()
                 .and_then(|s| s.to_str())
-            && terms.covers_name(stem)
         {
-            boost *= 1.25;
+            if terms.covers_name(stem) {
+                boost *= 1.25;
+            } else if count >= 2
+                && !crate::synonyms::is_filler(stem)
+                && query_set.contains(stem.to_ascii_lowercase().as_str())
+            {
+                boost *= 1.15;
+            }
         }
         // File preferences apply to both signals; lexical evidence must
         // not multiply semantic similarity (or vice versa).
