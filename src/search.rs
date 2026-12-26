@@ -43,12 +43,15 @@ pub fn search_paths(
         if !seen.insert(path.clone()) {
             continue;
         }
-        let (root, hits, matched) =
-            if (walk.hidden || walk.no_ignore) && path != Path::new("-") && path.is_dir() {
-                index::oneshot::directory(&path, query, limit, semantic, filters, walk)?
+        let (root, hits, matched) = if (walk.hidden || walk.no_ignore) && path != Path::new("-") {
+            if path.is_file() {
+                index::oneshot::search(Some(&path), query, limit, semantic, filters)?
             } else {
-                search_resolved(query, path, limit, semantic, quiet, filters)?
-            };
+                index::oneshot::directory(&path, query, limit, semantic, filters, walk)?
+            }
+        } else {
+            search_resolved(query, path, limit, semantic, quiet, filters)?
+        };
         lexical |= matched;
         // Keep sibling blocks in a file but don't return it again for overlapping scopes.
         if !multiple {
@@ -274,10 +277,10 @@ impl Filters {
                 "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc"
             ))
             && (self.exts.is_empty() || self.exts.contains(&ext))
-            && !self
+            && self
                 .globs
                 .as_ref()
-                .is_some_and(|globs| globs.matched(file, false).is_ignore())
+                .is_none_or(|globs| !globs.matched(file, false).is_ignore())
             && !self.excludes.is_match(file)
             && !file
                 .file_name()

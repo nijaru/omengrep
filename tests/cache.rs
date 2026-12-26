@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use assert_cmd::Command;
-use omengrep::index::{self, Index};
+use omengrep::index;
 use predicates::str::contains;
 use tempfile::tempdir;
 
@@ -103,14 +103,15 @@ fn ephemeral_snapshot_never_publishes_to_the_user_cache() {
     let root = tmp.path().join("input");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("a.txt"), "private input").unwrap();
-    let scratch = tmp.path().join("scratch");
-    let idx = index::open_ephemeral(&root, &scratch, true, false)
-        .unwrap()
-        .unwrap();
-    assert!(idx.generation_dir().starts_with(scratch));
-    assert_eq!(idx.manifest().files, 1);
-    assert!(!index::cache_dir(&root).unwrap().exists());
-    assert!(Index::open(&root).is_err());
+    let cache = tmp.path().join("cache");
+    for args in [["private", "a.txt"], ["private", "--hidden"]] {
+        og(&root, &cache)
+            .arg("--no-semantic")
+            .args(args)
+            .assert()
+            .success();
+    }
+    assert!(!cache.exists());
 }
 
 #[cfg(unix)]

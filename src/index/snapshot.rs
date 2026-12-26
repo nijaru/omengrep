@@ -58,8 +58,7 @@ impl Index {
         opened
     }
 
-    /// Open the supplied snapshot directly, including private one-shot
-    /// snapshots without an enclosing cache or CURRENT pointer.
+    /// Open a generation already selected by the caller.
     pub(super) fn open_generation(root: &Path, dir: &Path) -> Result<Self> {
         cache::check_dir(dir)?;
         for file in [MANIFEST_FILE, CATALOG_FILE, VECTORS_FILE] {
@@ -326,6 +325,8 @@ mod tests {
                 .rank_vectors(query, 10, false, |i| i == id)?
                 .is_empty()
         );
+        drop(index);
+        std::fs::remove_dir_all(crate::index::cache_dir(root)?)?;
         Ok(())
     }
 }

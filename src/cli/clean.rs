@@ -1,4 +1,4 @@
-//! og clean command: remove the .og index directory.
+//! og clean command: remove the nearest index's generated data.
 
 use std::path::Path;
 

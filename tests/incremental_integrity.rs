@@ -15,6 +15,18 @@ use omengrep::model::DeterministicEmbedder;
 use omengrep::model::Embedder;
 use omengrep::retrieve;
 
+// The source tempdir no longer owns its index. Remove only this fixture's cache.
+struct Fixture(tempfile::TempDir);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let cache = index::cache_dir(self.0.path()).unwrap();
+        if cache.exists() {
+            std::fs::remove_dir_all(cache).unwrap();
+        }
+    }
+}
+
 fn write(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
 }
@@ -56,8 +68,8 @@ fn expected_fp16(model: &dyn Embedder, source: &str) -> Vec<u8> {
 
 #[test]
 fn incremental_updates_keep_vector_rows_aligned() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
 
@@ -108,8 +120,8 @@ fn incremental_updates_keep_vector_rows_aligned() {
 
 #[test]
 fn incremental_deletion_removes_blocks() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
 
@@ -141,8 +153,8 @@ fn generation_names_mix_model_identity() {
     // Same content, different models => different generation names; the
     // manifest in staging is published with the rename (never mutated in
     // place under the old generation name).
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
     write(&root.join("src/x.rs"), "fn xray() {}\n");
 
@@ -170,8 +182,8 @@ fn generation_names_mix_model_identity() {
 
 #[test]
 fn staging_leftovers_are_cleaned_on_next_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
     write(&root.join("src/y.rs"), "fn yankee() {}\n");
     build(root);
@@ -218,8 +230,8 @@ impl Embedder for CountingEmbedder {
 
 #[test]
 fn rebuild_only_embeds_changed_sources() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     write(&root.join("a.rs"), "fn first() {}\n");
     write(&root.join("b.rs"), "fn second() {}\n");
 
@@ -241,8 +253,8 @@ fn rebuild_only_embeds_changed_sources() {
 
 #[test]
 fn freshness_tracks_text_binary_transitions() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     let file = root.join("payload");
     build(root);
     std::fs::write(&file, b"binary\0data").unwrap();
@@ -281,8 +293,8 @@ fn freshness_tracks_text_binary_transitions() {
 fn unreadable_changed_source_does_not_replace_the_generation() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     let edited = root.join("edited.rs");
     write(&edited, "fn old_symbol() {}\n");
     build(root);
@@ -311,8 +323,8 @@ fn unreadable_changed_source_does_not_replace_the_generation() {
 
 #[test]
 fn semantic_build_backfills_lexical_changes_without_reembedding_unchanged_blocks() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     write(&root.join("a.rs"), "fn alpha() {}\n");
     write(&root.join("b.rs"), "fn beta() {}\n");
     let mut model = CountingEmbedder::default();
@@ -352,8 +364,8 @@ fn semantic_build_backfills_lexical_changes_without_reembedding_unchanged_blocks
 
 #[test]
 fn invalid_model_leaves_current_generation_untouched() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     write(&root.join("source.rs"), "fn source() {}\n");
     build(root);
     let current = index_dir_generation(root);
@@ -367,8 +379,8 @@ fn invalid_model_leaves_current_generation_untouched() {
 
 #[test]
 fn mismatched_pending_vectors_are_rebuilt_in_a_new_generation() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
     write(&root.join("sample.rs"), "fn available() {}\n");
     build(root);
     let original = Index::open(root).unwrap();

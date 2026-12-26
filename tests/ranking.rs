@@ -3,10 +3,16 @@ use serde_json::Value;
 use std::fs;
 use tempfile::tempdir;
 
+fn og(root: &std::path::Path) -> Command {
+    thread_local! { static CACHE: tempfile::TempDir = tempdir().unwrap(); }
+    let mut cmd = Command::cargo_bin("og").unwrap();
+    cmd.current_dir(root)
+        .env("OG_CACHE_DIR", CACHE.with(|cache| cache.path().to_owned()));
+    cmd
+}
+
 fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
-    let result = Command::cargo_bin("og")
-        .unwrap()
-        .current_dir(root)
+    let result = og(root)
         .args(args)
         .arg("--json")
         .env("OG_AUTO_BUILD", "1")
@@ -112,9 +118,7 @@ fn related_word_forms_reach_the_implementation_without_prefix_matches() {
     let hits = run(root, &[query, "--no-semantic"], 0);
     assert_eq!(hits.as_array().unwrap().len(), 1);
     assert_eq!(hits[0]["name"], "run");
-    Command::cargo_bin("og")
-        .unwrap()
-        .current_dir(root)
+    og(root)
         .args([query, "--no-semantic", "-C", "1"])
         .assert()
         .success()

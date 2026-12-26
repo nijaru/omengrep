@@ -249,26 +249,8 @@ pub(crate) fn open_on_demand(root: &Path, quiet: bool, semantic: bool) -> Result
         root.display()
     );
 
-    open_first(root, &cache::for_root(root)?, quiet, semantic)
-}
-
-/// Use a fresh directory in the caller's temporary workspace, never the
-/// durable cache. Keep both directories alive until the snapshot is dropped.
-pub fn open_ephemeral(
-    root: &Path,
-    cache_dir: &Path,
-    quiet: bool,
-    semantic: bool,
-) -> Result<Option<Index>> {
-    let root = build_root(root)?;
-    anyhow::ensure!(
-        !cache_dir.try_exists()?,
-        "temporary cache must be a new directory"
-    );
-    open_first(&root, cache_dir, quiet, semantic)
-}
-
-fn open_first(root: &Path, og_dir: &Path, quiet: bool, semantic: bool) -> Result<Option<Index>> {
+    let cache_dir = cache::for_root(root)?;
+    let og_dir = cache_dir.as_path();
     let changes = scan::plan(root, Default::default(), Some(FIRST_SEARCH_BUDGET))
         .with_context(|| {
             format!(
@@ -724,5 +706,7 @@ mod tests {
         assert_eq!(refreshed.generation_dir(), current.generation_dir());
         let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
         assert_eq!(hits[0].name, "published_later");
+        drop((current, refreshed));
+        std::fs::remove_dir_all(cache).unwrap();
     }
 }
