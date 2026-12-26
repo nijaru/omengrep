@@ -218,6 +218,48 @@ fn exact_definitions_win_across_roots_even_under_a_limit() {
 }
 
 #[test]
+fn adjacent_terms_surface_an_explanation_over_repeated_isolated_words() {
+    let tmp = tempdir().unwrap();
+    let mut source = String::from("fn recover() { /* preserve the journal cursor */ resume(); }\n");
+    for i in 0..20 {
+        source.push_str(&format!(
+            "fn attempt_{i}() {{ journal(); read(); cursor(); journal(); read(); cursor(); }}\n"
+        ));
+    }
+    fs::write(tmp.path().join("lib.rs"), source).unwrap();
+    let hits = run(
+        tmp.path(),
+        &["restore journal cursor?", "--no-semantic", "-n", "1"],
+        0,
+    );
+    assert_eq!(hits[0]["name"], "recover");
+}
+
+#[test]
+fn exploration_shows_the_unique_local_caller_at_the_call_site() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let padding = "    work();\r\n".repeat(60);
+    let source = format!(
+        "fn helper() {{ /* quasar rollover */ }}\r\nfn drive() {{\r\n{padding}    log(\"λ\"); helper();\r\n{padding}}}\r\n"
+    );
+    let file = root.join("lib.rs");
+    fs::write(&file, &source).unwrap();
+    fs::write(root.join("other.rs"), "fn unrelated() { helper(); }").unwrap();
+    let args = ["explore", "quasar rollover", "--no-semantic"];
+    let hits = run(root, &args, 0);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[1]["name"], "drive");
+    assert!(hits[1]["content"].as_str().unwrap().contains("helper();"));
+    assert!(hits[1]["line"].as_u64().unwrap() <= 63 && hits[1]["end_line"].as_u64().unwrap() >= 63);
+    for extra in ["fn another() { helper(); }", "fn helper() {}"] {
+        fs::write(&file, format!("{source}{extra}")).unwrap();
+        let hits = run(root, &args, 0);
+        assert_eq!(hits.as_array().unwrap().len(), 1, "{extra}");
+    }
+}
+
+#[test]
 fn query_variants_locate_distant_evidence_in_one_definition() {
     let dir = tempdir().unwrap();
     let root = dir.path();

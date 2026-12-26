@@ -272,6 +272,15 @@ pub(crate) struct QueryTerms<'a> {
     groups: Vec<Vec<String>>,
 }
 
+pub(crate) fn is_filler(word: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "a", "an", "the", "how", "which", "what", "when", "where", "why", "does", "do", "are",
+        "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by", "with",
+    ];
+
+    FILLER.contains(&word.to_ascii_lowercase().as_str())
+}
+
 pub(crate) fn singular(word: &str) -> Option<String> {
     if word.len() < 5 || !word.is_ascii() {
         return None;

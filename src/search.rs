@@ -101,9 +101,11 @@ pub fn explore(
                 &filters,
                 &scope,
             )?;
-            if lexical {
-                retrieve::expand(&idx, query, &mut hits, &filters, &scope)?;
-            }
+            let caller = if lexical {
+                retrieve::expand(&idx, query, &mut hits, &filters, &scope)?
+            } else {
+                None
+            };
             for (rank, mut hit) in hits.into_iter().enumerate() {
                 let abs = root
                     .join(&hit.file)
@@ -114,7 +116,13 @@ pub fn explore(
                 origins
                     .entry(abs)
                     .or_insert_with(|| (root.clone(), relative));
-                ranked.push((rank, hit, focus));
+                let anchor = match caller {
+                    Some((position, offset)) if rank == position => {
+                        crate::evidence::Anchor::Call(offset)
+                    }
+                    _ => crate::evidence::Anchor::Query(focus),
+                };
+                ranked.push((rank, hit, anchor));
             }
         }
     }

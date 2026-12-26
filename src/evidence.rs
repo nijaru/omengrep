@@ -25,6 +25,13 @@ mod focus;
 use crate::types::SearchResult;
 pub(crate) use focus::Focus;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Anchor<'a> {
+    Query(&'a Focus),
+    /// Byte offset in the original block, not the enclosing file.
+    Call(usize),
+}
+
 /// Maximum number of lines in one snippet window.
 const MAX_SNIPPET_LINES: usize = 30;
 /// Minimum lines in a window, when the block has that many and the
@@ -44,12 +51,15 @@ const MAX_WINDOW_TOKENS: usize = 200;
 /// charged against the remaining budget as described above.
 pub fn select(results: &[SearchResult], query: &str, token_budget: usize) -> Vec<SearchResult> {
     let focus = Focus::new(query);
-    let candidates: Vec<_> = results.iter().map(|hit| (hit, &focus)).collect();
+    let candidates: Vec<_> = results
+        .iter()
+        .map(|hit| (hit, Anchor::Query(&focus)))
+        .collect();
     select_limited(&candidates, token_budget, usize::MAX)
 }
 
 pub(crate) fn select_limited(
-    results: &[(&SearchResult, &Focus)],
+    results: &[(&SearchResult, Anchor<'_>)],
     token_budget: usize,
     limit: usize,
 ) -> Vec<SearchResult> {
@@ -94,7 +104,11 @@ pub(crate) fn select_limited(
         }
         let lines: Vec<_> = content.lines().collect();
 
-        let anchor = focus.anchor(&lines, result, if token_budget == 0 { 1 } else { 5 });
+        let locate = |width| match focus {
+            Anchor::Query(query) => query.anchor(&lines, result, width),
+            Anchor::Call(offset) => content[..offset].bytes().filter(|&b| b == b'\n').count(),
+        };
+        let anchor = locate(if token_budget == 0 { 1 } else { 5 });
         let min_lines = if token_budget == 0 {
             1
         } else {
@@ -110,12 +124,7 @@ pub(crate) fn select_limited(
             trimmed = trim_result(
                 result,
                 &lines,
-                window_range(
-                    &lines,
-                    focus.anchor(&lines, result, 1),
-                    remaining.saturating_mul(4),
-                    1,
-                ),
+                window_range(&lines, locate(1), remaining.saturating_mul(4), 1),
             );
             cost = estimate_tokens(trimmed.content.as_deref().unwrap_or_default());
             if cost > remaining && token_budget > 0 {
@@ -124,7 +133,10 @@ pub(crate) fn select_limited(
                 }
                 let line = trimmed.content.as_deref().unwrap();
                 let cap = remaining.saturating_mul(4);
-                let pos = focus.first_match(line);
+                let pos = match focus {
+                    Anchor::Query(query) => query.first_match(line),
+                    Anchor::Call(offset) => content[..offset].rsplit('\n').next().unwrap().len(),
+                };
                 let skip = line[..pos]
                     .chars()
                     .count()

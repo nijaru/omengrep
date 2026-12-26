@@ -36,12 +36,7 @@ impl Focus {
             if words.len() >= 64 {
                 break;
             }
-            const FILLER: &[&str] = &[
-                "a", "an", "the", "how", "which", "what", "when", "where", "why", "does", "do",
-                "are", "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by",
-                "with",
-            ];
-            if term.len() < 2 || (terms.is_task() && FILLER.contains(&term.as_str())) {
+            if term.len() < 2 || (terms.is_task() && crate::synonyms::is_filler(&term)) {
                 continue;
             }
             let key = singular(&term).unwrap_or_else(|| term.clone());

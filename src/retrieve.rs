@@ -112,21 +112,41 @@ pub(crate) fn search_with_signal(
         Vec::new()
     };
 
-    let lexical_matched =
-        !definitions.is_empty() || !bm25_hits.is_empty() || !trigram_hits.is_empty();
-
-    let channels: Vec<(f32, Channel)> =
-        vec![(1.0, bm25_hits), (0.7, trigram_hits), (1.0, vector_hits)];
+    // Give adjacent terms an independent vote. A rare phrase can be
+    // buried beneath documents repeating its individual words. Use only
+    // original neighbors, never pairs manufactured by query expansion.
+    let mut channels = vec![(1.0, bm25_hits), (0.7, trigram_hits)];
+    if terms.is_task() {
+        let words: Vec<_> = query
+            .split_whitespace()
+            .take(24)
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+            .collect();
+        let pairs = words
+            .windows(2)
+            .filter(|pair| {
+                pair.iter()
+                    .all(|word| word.len() >= 4 && !crate::synonyms::is_filler(word))
+            })
+            .map(|pair| fts_quote(&pair.join(" ")))
+            .collect::<Vec<_>>();
+        if !pairs.is_empty() {
+            let phrases = fts_search(conn, "block_fts", &pairs.join(" OR "), pool, &eligible)?;
+            channels.push((0.8, phrases));
+        }
+    }
+    let lexical_ids: HashSet<_> = channels
+        .iter()
+        .flat_map(|(_, hits)| hits.iter().map(|&(id, _)| id))
+        .collect();
+    let lexical_matched = !definitions.is_empty() || !lexical_ids.is_empty();
+    channels.push((1.0, vector_hits));
     let mut fused = rrf_fuse(&channels, shortlist);
     if !definitions.is_empty() {
         let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
         fused.retain(|(id, _)| !exact_ids.contains(id));
     }
 
-    let lexical_ids: HashSet<_> = channels[..2]
-        .iter()
-        .flat_map(|(_, hits)| hits.iter().map(|&(id, _)| id))
-        .collect();
     let mut discovered = hydrate(conn, fused, |id| {
         if lexical_ids.contains(&id) {
             MatchTier::Lexical
