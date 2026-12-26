@@ -58,27 +58,24 @@ pub(crate) fn select_limited(
     let terms = query_terms(query);
     let phrase = normalized_query(query);
 
-    // Priority order: first hit per file, then all other hits, each in
-    // input (rank) order. Output order is restored to input order at
-    // the end, so diversity only affects membership and budget use.
-    let mut seen_files: HashSet<&str> = HashSet::new();
-    let mut priority: Vec<usize> = Vec::with_capacity(results.len());
-    let mut rest: Vec<usize> = Vec::new();
-    for (idx, result) in results.iter().enumerate() {
-        if seen_files.insert(result.file.as_str()) {
-            priority.push(idx);
-        } else {
-            rest.push(idx);
-        }
-    }
-    priority.extend(rest);
-    priority.sort_by_key(|&idx| results[idx].tier);
+    // Give a new file a two-position advantage, not an unconditional
+    // veto over nearby supporting evidence in the same file.
+    let mut seen_files = HashSet::new();
+    let mut priority: Vec<_> = results
+        .iter()
+        .enumerate()
+        .map(|(idx, hit)| {
+            let repeated = !seen_files.insert(hit.file.as_str());
+            (hit.tier, idx + if repeated { 2 } else { 0 }, idx)
+        })
+        .collect();
+    priority.sort_unstable();
 
     let mut chosen: Vec<Option<SearchResult>> = vec![None; results.len()];
     let mut taken = Vec::new();
     let mut remaining = token_budget;
 
-    for idx in priority {
+    for (_, _, idx) in priority {
         if taken.len() >= limit {
             break;
         }

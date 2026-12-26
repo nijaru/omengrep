@@ -88,7 +88,10 @@ pub(crate) fn search_with_signal(
         return Ok((Vec::new(), false));
     }
     let conn = index.catalog();
-    let pool = fetch_k(k);
+    // Rerank before applying the display limit. A small -n should not
+    // eliminate candidates before name, source and content signals apply.
+    let shortlist = k.max(32);
+    let pool = fetch_k(k).max(100);
     let eligible = Candidates::new(conn, filters, scope, None)?;
     if eligible.is_empty() {
         return Ok((Vec::new(), false));
@@ -113,7 +116,7 @@ pub(crate) fn search_with_signal(
 
     let channels: Vec<(f32, Channel)> =
         vec![(1.0, bm25_hits), (0.7, trigram_hits), (1.0, vector_hits)];
-    let mut fused = rrf_fuse(&channels, k);
+    let mut fused = rrf_fuse(&channels, shortlist);
     if !definitions.is_empty() {
         let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
         fused.retain(|(id, _)| !exact_ids.contains(id));
@@ -131,11 +134,9 @@ pub(crate) fn search_with_signal(
         }
     })?;
     crate::boost::boost_results(&mut discovered, query);
-    if definitions.is_empty() {
-        return Ok((discovered, lexical_matched));
-    }
+    discovered.truncate(k - definitions.len());
     let mut results = hydrate(conn, definitions, |_| MatchTier::Exact)?;
-    results.extend(discovered.into_iter().take(k - results.len()));
+    results.extend(discovered);
     Ok((results, lexical_matched))
 }
 
@@ -378,8 +379,22 @@ pub(crate) fn expand(
             ],
             |row| row.get::<_, String>(0),
         )?;
+        // Check query-named calls first, even when the function starts
+        // with several unrelated setup calls. Keep the lookup bound.
+        let mut names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+        let overlap = |name: &str| {
+            crate::tokenize::extract_terms(name)
+                .iter()
+                .filter(|term| terms.contains(term))
+                .count()
+        };
+        names.sort_by_cached_key(|name| {
+            std::cmp::Reverse((terms.contains(&name.to_lowercase()), overlap(name)))
+        });
         for name in names {
-            let name = name?;
+            if seen.len() >= 16 {
+                break;
+            }
             if name.len() < 3 || !seen.insert(name.clone()) {
                 continue;
             }
@@ -387,24 +402,14 @@ pub(crate) fn expand(
             if let [(id, _)] = defs.as_slice() {
                 let mut candidates =
                     hydrate(conn, vec![(*id, hit.score * 0.8)], |_| MatchTier::Lexical)?;
-                if let Some(def) = candidates.pop() {
-                    let matches = |s: &str| {
-                        crate::tokenize::extract_terms(s)
-                            .iter()
-                            .any(|term| terms.contains(term))
-                    };
-                    if matches(&name) || def.content.as_deref().is_some_and(matches) {
-                        related.push(def);
-                        break;
-                    }
+                if let Some(def) = candidates.pop()
+                    && (overlap(&name) > 0
+                        || def.content.as_deref().is_some_and(|s| overlap(s) > 0))
+                {
+                    related.push(def);
+                    break;
                 }
             }
-            if seen.len() >= 16 {
-                break;
-            }
-        }
-        if seen.len() >= 16 {
-            break;
         }
     }
     for (i, def) in related.into_iter().enumerate() {
@@ -446,28 +451,34 @@ fn exact_definitions(
         "block_fts"
     };
     let sql = format!(
-        "SELECT b.id FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
+        "SELECT b.id, b.file FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
          WHERE {table} MATCH ?1 AND b.name = ?2
            AND b.block_type IN ('function', 'class', 'method')
-         ORDER BY b.file, b.start_line, b.id LIMIT ?3"
+         ORDER BY b.file, b.start_line, b.id"
     );
-    let limit = if eligible.unrestricted() {
-        k.min(i64::MAX as usize) as i64
-    } else {
-        -1
-    };
+    // Keep the exact tier intact, but do not let an alphabetically
+    // earlier fixture consume the limit before a live definition.
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params![fts_quote(name), name, limit])?;
+    let mut rows = stmt.query(rusqlite::params![fts_quote(name), name])?;
     let mut definitions = Vec::new();
+    let mut supporting = Vec::new();
     while definitions.len() < k
         && let Some(row) = rows.next()?
     {
         let id = row.get(0)?;
-        if eligible.contains(id) {
-            // Exact-name tier above the maximum boosted RRF score.
+        if !eligible.contains(id) {
+            continue;
+        }
+        let file: String = row.get(1)?;
+        if crate::boost::support_weight(&file) < 1.0 {
+            if supporting.len() < k {
+                supporting.push((id, 1.0));
+            }
+        } else {
             definitions.push((id, 1.0));
         }
     }
+    definitions.extend(supporting.into_iter().take(k - definitions.len()));
     Ok(definitions)
 }
 

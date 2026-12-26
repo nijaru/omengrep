@@ -14,7 +14,8 @@ use crate::types::SearchResult;
 /// - File path relevance: 1.15x (code queries only)
 /// - Max total boost capped at 4x
 ///
-/// Boosts reorder the fused shortlist, not its membership.
+/// Prefer working implementations over supporting test and fixture
+/// material unless the query asks for it. Never exclude a candidate.
 pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
     if results.is_empty() || query.is_empty() {
         return;
@@ -27,10 +28,13 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
         .map(|s| s.as_str())
         .collect();
 
-    // Name/term boosts only apply to code-style queries (camelCase or snake_case).
-    // NL queries like "parse HTTP headers" have no identifier patterns — applying
-    // name boosts promotes wrong results that happen to share English words with the query.
     let is_code_query = looks_like_code_query(query);
+    // In a task like "lock task directory", the leading action may
+    // name the implementation. Don't reward arbitrary shared words.
+    let action = query
+        .split_whitespace()
+        .next()
+        .filter(|word| !is_code_query && query_set.len() > 1 && word.len() >= 4);
 
     let query_wants_class = query_set
         .iter()
@@ -39,6 +43,25 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
         .iter()
         .any(|t| matches!(*t, "function" | "func" | "fn" | "method" | "def"));
 
+    let wants_support = query_set.iter().any(|term| {
+        matches!(
+            *term,
+            "test"
+                | "tests"
+                | "testing"
+                | "fixture"
+                | "fixtures"
+                | "mock"
+                | "mocks"
+                | "spec"
+                | "specs"
+                | "benchmark"
+                | "benchmarks"
+                | "bench"
+                | "snapshot"
+                | "snapshots"
+        )
+    });
     for r in results.iter_mut() {
         let mut boost: f64 = 1.0;
         let block_type = r.block_type.to_lowercase();
@@ -57,6 +80,12 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
                     boost *= 1.0 + (0.3 * overlap as f64);
                 }
             }
+        }
+
+        if matches!(block_type.as_str(), "function" | "method")
+            && action.is_some_and(|word| r.name.eq_ignore_ascii_case(word))
+        {
+            boost *= 1.15;
         }
 
         // 2. Content match (NL queries only)
@@ -104,6 +133,10 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
             }
         }
 
+        if !wants_support {
+            boost *= support_weight(&r.file);
+        }
+
         // Cap at 4x
         boost = boost.min(4.0);
 
@@ -115,6 +148,32 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+}
+
+pub(crate) fn support_weight(path: &str) -> f64 {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split(['/', '\\']);
+    if parts.clone().any(|p| {
+        matches!(
+            p,
+            "fixtures" | "fixture" | "__fixtures__" | "testdata" | "__snapshots__"
+        )
+    }) {
+        return 0.45;
+    }
+    if parts
+        .clone()
+        .any(|p| matches!(p, "tests" | "test" | "__tests__" | "spec" | "specs"))
+        || parts.next_back().is_some_and(|p| {
+            p.starts_with("test_")
+                || p.contains(".test.")
+                || p.contains(".spec.")
+                || p.contains("_test.")
+        })
+    {
+        return 0.72;
+    }
+    1.0
 }
 
 /// Returns true if the query looks like a code identifier (camelCase or snake_case).

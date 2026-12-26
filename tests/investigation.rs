@@ -16,6 +16,66 @@ fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn live_code_outranks_fixture_copies_before_limiting() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["fixtures", "src"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(
+            root.join(dir).join("storage.rs"),
+            "fn persist_checkpoint() { write_checkpoint_record(); }",
+        )
+        .unwrap();
+    }
+    for query in ["persist_checkpoint", "persist checkpoint record"] {
+        let hits = run(root, &["--no-semantic", "-n", "1", query, "."], 0);
+        assert_eq!(hits[0]["file"], "src/storage.rs", "{query}");
+        let scoped = run(root, &["--no-semantic", "-n", "1", query, "fixtures"], 0);
+        assert_eq!(scoped[0]["file"], "fixtures/storage.rs");
+    }
+    let hits = run(
+        root,
+        &["--no-semantic", "persist checkpoint fixture", "."],
+        0,
+    );
+    // Identical text still has a small RRF rank difference. Neither
+    // copy should carry a fixture penalty when fixtures were requested.
+    assert!(hits[1]["score"].as_f64().unwrap() > 0.9 * hits[0]["score"].as_f64().unwrap());
+}
+
+#[test]
+fn exploration_prefers_named_callee_over_earlier_setup() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("src.rs"),"fn release_generation() { generation_setup(); publish(); }\nfn generation_setup() {}\nfn publish() { commit(); }").unwrap();
+    for i in 0..6 {
+        fs::write(
+            root.join(format!("d{i}.rs")),
+            format!("fn release_generation_{i}() {{}}"),
+        )
+        .unwrap();
+    }
+    let hits = run(
+        root,
+        &[
+            "explore",
+            "release generation publish",
+            "--no-semantic",
+            "-n",
+            "5",
+        ],
+        0,
+    );
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["name"] == "publish"),
+        "{hits}"
+    );
+}
+
+#[test]
 fn exact_definitions_win_across_roots_even_under_a_limit() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
