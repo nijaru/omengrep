@@ -1,7 +1,7 @@
 //! og search command: query or file-ref search with filters + output.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -16,6 +16,7 @@ pub struct SearchParams<'a> {
     pub quiet: bool,
     pub file_types: Option<&'a str>,
     pub exclude: &'a [String],
+    pub globs: &'a [String],
     pub code_only: bool,
     pub no_semantic: bool,
     pub context_lines: usize,
@@ -25,21 +26,27 @@ pub struct SearchParams<'a> {
 
 impl SearchParams<'_> {
     fn filters(&self) -> Result<search::Filters> {
-        search::Filters::new(self.file_types, self.exclude, self.code_only, self.regex)
+        search::Filters::new(self.file_types, self.exclude, self.code_only, self.regex)?
+            .with_globs(self.globs)
     }
 }
 
-pub fn run(query: &str, path: Option<&Path>, params: &SearchParams<'_>) -> Result<()> {
+pub fn run(
+    query: &str,
+    paths: Vec<PathBuf>,
+    walk: search::WalkOptions,
+    params: &SearchParams<'_>,
+) -> Result<()> {
     let filters = params.filters()?;
-    let path = path.unwrap_or(Path::new("."));
     let t0 = Instant::now();
-    let (root, results, lexical_matched) = search::run_search(
+    let (results, lexical_matched) = search::search_paths(
         query,
-        path,
+        paths,
         params.num_results,
         !params.no_semantic,
         params.quiet,
         &filters,
+        walk,
     )?;
     let search_time = t0.elapsed();
 
@@ -57,7 +64,6 @@ pub fn run(query: &str, path: Option<&Path>, params: &SearchParams<'_>) -> Resul
         results,
         params.format,
         false,
-        &root,
         params.context_lines,
         Some(query),
         params.highlight.then_some(query),
@@ -107,10 +113,9 @@ pub fn run_similar(
         _ => None,
     };
     output::print_results(
-        results,
+        results.into_iter().map(|hit| (root.clone(), hit)).collect(),
         params.format,
         true,
-        &root,
         params.context_lines,
         None,
         highlight,

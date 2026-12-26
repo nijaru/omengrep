@@ -1,21 +1,21 @@
-//! A single input needs no directory walk, publication or cache entry.
-use std::fs::{self, File};
-use std::hash::{BuildHasher, RandomState};
+//! Explicit files, stdin and nonstandard directory walks never publish a cache.
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::catalog;
-use crate::extract::Extractor;
-use crate::index::{CATALOG_FILE, Index, MANIFEST_FILE, VECTORS_FILE, embed_pending};
+use crate::index::{
+    self, CATALOG_FILE, FIRST_SEARCH_BUDGET, Index, MANIFEST_FILE, VECTORS_FILE, embed_pending,
+};
 use crate::manifest::{MANIFEST_VERSION, Manifest};
 use crate::model::{self, Embedder};
 use crate::retrieve;
-use crate::scan::Fingerprint;
+use crate::scan::{self, Fingerprint, MAX_FILE_SIZE, SourceFile, WalkOptions};
 use crate::scope::Scope;
 use crate::search::Filters;
-use crate::types::{Block, SearchResult};
+use crate::types::SearchResult;
 use crate::vectors::VectorWriter;
 
 /// `None` denotes explicit stdin, never an implicit read from a pipe.
@@ -45,13 +45,82 @@ pub(crate) fn search(
             .with_context(|| format!("reading {}", path.display()))?,
         None => read_text(io::stdin().lock()).context("reading stdin")?,
     };
-    let blocks = Extractor::new().extract(name, &source)?;
-    if blocks.is_empty() {
+
+    let file = SourceFile {
+        path: name.to_owned(),
+        fingerprint: Fingerprint {
+            size: source.len() as i64,
+            mtime: 0,
+            ctime: 0,
+        },
+        source,
+    };
+    search_files(root, vec![file], query, k, semantic, filters)
+}
+
+pub(crate) fn directory(
+    root: &Path,
+    query: &str,
+    k: usize,
+    semantic: bool,
+    filters: &Filters,
+    walk: WalkOptions,
+) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
+    let mut files = scan::plan_with(root, Default::default(), Some(FIRST_SEARCH_BUDGET), walk)
+        .context("one-off search too large or unreadable; narrow the search path")?
+        .load()?
+        .changed;
+    files.retain(|f| filters.matches_file(Path::new(&f.path)));
+    search_files(root.to_owned(), files, query, k, semantic, filters)
+}
+
+fn search_files(
+    root: PathBuf,
+    files: Vec<SourceFile>,
+    query: &str,
+    k: usize,
+    semantic: bool,
+    filters: &Filters,
+) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
+    if files.is_empty() || k == 0 || query.trim().is_empty() {
+        return Ok((root, Vec::new(), false));
+    }
+    // The catalog and mmap must close before the temporary directory.
+    let dir = tempfile::tempdir()?;
+    let conn = catalog::open(&dir.path().join(CATALOG_FILE))?;
+    catalog::init_schema(&conn)?;
+    let count = files.len();
+    index::store_files(&conn, None, files)?;
+    let blocks = catalog::count_blocks(&conn)?;
+    if blocks == 0 {
         return Ok((root, Vec::new(), false));
     }
     let model = semantic.then(model::default_embedder).transpose()?;
-    let dir = Scratch::new()?;
-    let index = dir.open(&root, name, &source, &blocks, model)?;
+    if let Some(model) = &model {
+        let mut vectors = VectorWriter::create(&dir.path().join(VECTORS_FILE), model.dims())?;
+        embed_pending(&conn, &mut vectors, model.as_ref())?;
+        vectors.finish()?;
+    }
+    drop(conn);
+    Manifest {
+        version: MANIFEST_VERSION,
+        root: root
+            .to_str()
+            .context("search root must be UTF-8")?
+            .to_owned(),
+        model_id: model
+            .as_ref()
+            .map_or_else(String::new, |m| m.id().to_owned()),
+        dims: model.as_deref().map_or(0, Embedder::dims),
+        schema_version: catalog::SCHEMA_VERSION,
+        blocks,
+        pending_blocks: if model.is_some() { 0 } else { blocks },
+        files: count,
+        built_at: 0,
+        content_hash: String::new(),
+    }
+    .write(&dir.path().join(MANIFEST_FILE))?;
+    let index = Index::open_generation(&root, dir.path())?.with_query_model(model)?;
     let (hits, lexical) =
         retrieve::search_with_signal(&index, query, k, semantic, filters, &Scope::All)?;
     Ok((root, hits, lexical))
@@ -59,110 +128,13 @@ pub(crate) fn search(
 
 fn read_text(input: impl Read) -> Result<String> {
     // Same per-file cap as the directory scanner, including for pipes and growing files.
-    const LIMIT: u64 = 1_000_000;
+
     let mut bytes = Vec::new();
-    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "input exceeds {LIMIT} bytes");
+    input.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_FILE_SIZE,
+        "input exceeds {MAX_FILE_SIZE} bytes"
+    );
     anyhow::ensure!(!bytes.contains(&0), "binary input contains a NUL byte");
     String::from_utf8(bytes).context("input must be UTF-8")
-}
-
-/// The regular ranker reads a SQLite snapshot and mmap vectors. Own their
-/// private directory until both handles close, including on early returns.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let nonce = RandomState::new().hash_one(());
-        let path = std::env::temp_dir().join(format!("og-{nonce:016x}"));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&path)
-            .context("creating temporary search directory")?;
-        Ok(Self(path))
-    }
-
-    fn open(
-        &self,
-        root: &Path,
-        name: &str,
-        source: &str,
-        blocks: &[Block],
-        model: Option<Box<dyn Embedder>>,
-    ) -> Result<Index> {
-        let conn = catalog::open(&self.0.join(CATALOG_FILE))?;
-        catalog::init_schema(&conn)?;
-        let fingerprint = Fingerprint {
-            size: source.len() as i64,
-            mtime: 0,
-            ctime: 0,
-        };
-        let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
-        catalog::insert_file(&conn, name, fingerprint, &hash, blocks)?;
-        if let Some(model) = &model {
-            let mut vectors = VectorWriter::create(&self.0.join(VECTORS_FILE), model.dims())?;
-            embed_pending(&conn, &mut vectors, model.as_ref())?;
-            vectors.finish()?;
-        }
-        drop(conn);
-        Manifest {
-            version: MANIFEST_VERSION,
-            root: root
-                .to_str()
-                .context("search root must be UTF-8")?
-                .to_owned(),
-            model_id: model
-                .as_ref()
-                .map_or_else(String::new, |m| m.id().to_owned()),
-            dims: model.as_deref().map_or(0, Embedder::dims),
-            schema_version: catalog::SCHEMA_VERSION,
-            blocks: blocks.len(),
-            pending_blocks: if model.is_some() { 0 } else { blocks.len() },
-            files: 1,
-            built_at: 0,
-            content_hash: hash,
-        }
-        .write(&self.0.join(MANIFEST_FILE))?;
-        Index::open_generation(root, &self.0)?.with_query_model(model)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!(
-                "Could not remove temporary search directory {}: {error}",
-                self.0.display()
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::DeterministicEmbedder;
-    use crate::types::block_text;
-
-    #[test]
-    fn temporary_vectors_are_queryable_and_cleaned_up() -> Result<()> {
-        let root = std::env::current_dir()?;
-        let source = "fn sample() {}";
-        let blocks = Extractor::new().extract("sample.rs", source)?;
-        let block = &blocks[0];
-        let query = block_text(&block.block_type, &block.name, &block.content);
-        let path = {
-            let dir = Scratch::new()?;
-            let model = Box::new(DeterministicEmbedder::default());
-            let index = dir.open(&root, "sample.rs", source, &blocks, Some(model))?;
-            let hits = index.rank_vectors(&query, 1, false, |_| true)?;
-            assert_eq!(hits.len(), 1);
-            assert!(hits[0].1 > 0.99);
-            dir.0.clone()
-        };
-        assert!(!path.exists());
-        Ok(())
-    }
 }

@@ -22,8 +22,16 @@ struct Og {
     /// Words or identifier to search for
     query: Option<String>,
 
-    /// Directory or file to search (default: current directory)
-    path: Option<PathBuf>,
+    /// Files or directories to search (default: current directory; - reads stdin)
+    paths: Vec<PathBuf>,
+
+    /// Include hidden files and directories in a one-off search
+    #[usage(long)]
+    hidden: bool,
+
+    /// Disregard ignore files in a one-off search
+    #[usage(long)]
+    no_ignore: bool,
 
     #[usage(flatten)]
     search: SearchOptions,
@@ -61,6 +69,10 @@ struct SearchOptions {
     /// Filter file types (py,js,ts)
     #[usage(short = 't', long, name = "type")]
     file_types: Option<String>,
+
+    /// Match paths by glob; prefix with ! to exclude (repeatable)
+    #[usage(short = 'g', long, name = "glob")]
+    globs: Vec<String>,
 
     /// Exclude glob patterns
     #[usage(long)]
@@ -100,6 +112,7 @@ impl SearchOptions {
             quiet: self.quiet,
             file_types: self.file_types.as_deref(),
             exclude: &self.exclude,
+            globs: &self.globs,
             code_only: self.code_only,
             no_semantic: self.no_semantic,
             context_lines: self.context_lines,
@@ -242,7 +255,15 @@ pub fn run() -> anyhow::Result<()> {
         // No subcommand: `og "query" [path]` is the default search
         // surface; a completely bare `og` prints help.
         None => match cli.query {
-            Some(query) => search::run(&query, cli.path.as_deref(), &cli.search.params()),
+            Some(query) => search::run(
+                &query,
+                cli.paths,
+                omengrep::search::WalkOptions {
+                    hidden: cli.hidden,
+                    no_ignore: cli.no_ignore,
+                },
+                &cli.search.params(),
+            ),
             None => {
                 let page = Og::render_help(Og::command(), false).unwrap_or_default();
                 print!("{page}");

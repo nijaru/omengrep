@@ -4,12 +4,74 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ignore::overrides::{Override, OverrideBuilder};
 use regex::Regex;
+
+pub use crate::scan::WalkOptions;
 
 use crate::index;
 use crate::retrieve;
 use crate::scope::Scope;
 use crate::types::{FileRef, SearchResult};
+
+pub type LocatedHit = (PathBuf, SearchResult);
+
+/// Merge scoped matches without losing the index-relative identity of each file.
+pub fn search_paths(
+    query: &str,
+    mut paths: Vec<PathBuf>,
+    limit: usize,
+    semantic: bool,
+    quiet: bool,
+    filters: &Filters,
+    walk: WalkOptions,
+) -> Result<(Vec<LocatedHit>, bool)> {
+    if paths.is_empty() {
+        paths.push(".".into());
+    }
+    let mut seen = HashSet::new();
+    let multiple = paths.len() > 1;
+    let mut results = Vec::new();
+    let mut lexical = false;
+    for path in paths {
+        let path = if path.as_os_str() == "-" {
+            path
+        } else {
+            path.canonicalize()
+                .with_context(|| format!("opening search path {}", path.display()))?
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let (root, hits, matched) =
+            if (walk.hidden || walk.no_ignore) && path != Path::new("-") && path.is_dir() {
+                index::oneshot::directory(&path, query, limit, semantic, filters, walk)?
+            } else {
+                search_resolved(query, path, limit, semantic, quiet, filters)?
+            };
+        lexical |= matched;
+        // Keep sibling blocks in a file but don't return it again for overlapping scopes.
+        if !multiple {
+            return Ok((
+                hits.into_iter().map(|h| (root.clone(), h)).collect(),
+                lexical,
+            ));
+        }
+        let files: HashSet<_> = results
+            .iter()
+            .map(|(root, hit): &LocatedHit| root.join(&hit.file))
+            .collect();
+        results.extend(
+            hits.into_iter()
+                .filter(|hit| !files.contains(&root.join(&hit.file)))
+                .map(|hit| (root.clone(), hit)),
+        );
+        // Exact definitions score above fused candidates. Preserve path order on ties.
+        results.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+        results.truncate(limit);
+    }
+    Ok((results, lexical))
+}
 
 /// Search the nearest index, or search stdin (`-`) and unindexed files
 /// in isolation. Apply scope and filters before ranking and limiting.
@@ -21,12 +83,26 @@ pub fn run_search(
     quiet: bool,
     filters: &Filters,
 ) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
-    if path.as_os_str() == "-" {
+    let path = if path.as_os_str() == "-" {
+        path.to_owned()
+    } else {
+        path.canonicalize()
+            .with_context(|| format!("opening search path {}", path.display()))?
+    };
+    search_resolved(query, path, num_results, with_semantic, quiet, filters)
+}
+
+fn search_resolved(
+    query: &str,
+    start: PathBuf,
+    num_results: usize,
+    with_semantic: bool,
+    quiet: bool,
+    filters: &Filters,
+) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
+    if start.as_os_str() == "-" {
         return index::oneshot::search(None, query, num_results, with_semantic, filters);
     }
-    let start = path
-        .canonicalize()
-        .with_context(|| format!("opening search path {}", path.display()))?;
     if num_results == 0 || query.trim().is_empty() {
         return Ok((start, Vec::new(), false));
     }
@@ -106,6 +182,7 @@ pub fn run_similar(
 pub struct Filters {
     exts: HashSet<String>,
     excludes: GlobSet,
+    globs: Option<Override>,
     code_only: bool,
     pub(crate) regex: Option<Regex>,
 }
@@ -158,13 +235,31 @@ impl Filters {
         Ok(Self {
             exts,
             excludes: excludes.build()?,
+            globs: None,
             code_only,
             regex: regex.map(Regex::new).transpose().context("invalid regex")?,
         })
     }
 
+    pub fn with_globs(mut self, patterns: &[String]) -> Result<Self> {
+        if !patterns.is_empty() {
+            let mut builder = OverrideBuilder::new("");
+            for pattern in patterns {
+                builder
+                    .add(pattern)
+                    .with_context(|| format!("invalid glob {pattern:?}"))?;
+            }
+            self.globs = Some(builder.build()?);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.exts.is_empty() && self.excludes.is_empty() && !self.code_only && self.regex.is_none()
+        self.globs.is_none()
+            && self.exts.is_empty()
+            && self.excludes.is_empty()
+            && !self.code_only
+            && self.regex.is_none()
     }
 
     pub(crate) fn matches_file(&self, file: &Path) -> bool {
@@ -179,6 +274,10 @@ impl Filters {
                 "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc"
             ))
             && (self.exts.is_empty() || self.exts.contains(&ext))
+            && !self
+                .globs
+                .as_ref()
+                .is_some_and(|globs| globs.matched(file, false).is_ignore())
             && !self.excludes.is_match(file)
             && !file
                 .file_name()

@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::types::{OutputFormat, SearchResult};
 
 /// JSON consumers can resolve each index-relative `file` against `root`.
-fn print_located_json(root: &Path, results: &[SearchResult]) -> anyhow::Result<()> {
+fn print_located_json(results: &[(PathBuf, SearchResult)]) -> anyhow::Result<()> {
     #[derive(Serialize)]
     struct Located<'a> {
         root: &'a Path,
@@ -20,7 +20,7 @@ fn print_located_json(root: &Path, results: &[SearchResult]) -> anyhow::Result<(
     }
     let hits: Vec<_> = results
         .iter()
-        .map(|result| Located { root, result })
+        .map(|(root, result)| Located { root, result })
         .collect();
     writeln!(
         io::stdout().lock(),
@@ -61,9 +61,9 @@ fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
 
 /// Prefer short paths under the calling directory; otherwise print an
 /// absolute path rather than a path relative to an implicit index root.
-fn display_paths(root: &Path) -> impl Fn(&str) -> PathBuf + '_ {
+fn display_paths() -> impl Fn(&Path, &str) -> PathBuf {
     let cwd = std::env::current_dir().and_then(|p| p.canonicalize()).ok();
-    move |file| {
+    move |root, file| {
         let abs = root.join(file);
         if let Some(relative) = cwd.as_deref().and_then(|base| abs.strip_prefix(base).ok()) {
             relative.to_path_buf()
@@ -75,27 +75,32 @@ fn display_paths(root: &Path) -> impl Fn(&str) -> PathBuf + '_ {
 
 /// Print search results in the specified format.
 pub fn print_results(
-    mut results: Vec<SearchResult>,
+    mut results: Vec<(PathBuf, SearchResult)>,
     format: OutputFormat,
     show_score: bool,
-    root: &Path,
     context_lines: usize,
     preview_query: Option<&str>,
     highlight_query: Option<&str>,
 ) -> anyhow::Result<()> {
     if matches!(format, OutputFormat::Json | OutputFormat::NoContent) {
         if matches!(format, OutputFormat::NoContent) {
-            for result in &mut results {
+            for (_, result) in &mut results {
                 result.content = None;
             }
         }
-        return print_located_json(root, &results);
+        return print_located_json(&results);
     }
 
-    let display_path = display_paths(root);
-    for result in &mut results {
-        result.file = display_path(&result.file).to_string_lossy().into_owned();
-    }
+    let display_path = display_paths();
+    let results: Vec<_> = results
+        .into_iter()
+        .map(|(root, mut result)| {
+            result.file = display_path(&root, &result.file)
+                .to_string_lossy()
+                .into_owned();
+            result
+        })
+        .collect();
     if let OutputFormat::FilesOnly { nul } = format {
         let mut out = io::stdout().lock();
         let mut seen = HashSet::new();

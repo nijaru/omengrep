@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 
 /// Maximum file size to index (1MB).
-const MAX_FILE_SIZE: u64 = 1_000_000;
+pub(crate) const MAX_FILE_SIZE: u64 = 1_000_000;
 
 // Keep small and first-search walks serial. For larger existing indexes,
 // amortize the walker and merge locks over each batch of metadata probes.
@@ -149,7 +149,7 @@ fn should_skip(path: &Path) -> bool {
         None => return true,
     };
 
-    if name.starts_with('.') || name.ends_with("-lock.json") {
+    if name.starts_with(".env.") || name.ends_with("-lock.json") {
         return true;
     }
 
@@ -275,19 +275,42 @@ impl Plan {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct WalkOptions {
+    pub hidden: bool,
+    pub no_ignore: bool,
+}
+
 pub(crate) fn plan(
+    root: &Path,
+    previous: HashMap<String, Fingerprint>,
+    budget: Option<Budget>,
+) -> Result<Plan> {
+    plan_with(root, previous, budget, WalkOptions::default())
+}
+
+pub(crate) fn plan_with(
     root: &Path,
     mut previous: HashMap<String, Fingerprint>,
     budget: Option<Budget>,
+    options: WalkOptions,
 ) -> Result<Plan> {
     let mut unchanged = 0;
     let mut candidates = Vec::new();
     let mut bytes = 0;
     let mut walker = WalkBuilder::new(root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
+        .hidden(!options.hidden)
+        .ignore(!options.no_ignore)
+        .git_ignore(!options.no_ignore)
+        .git_global(!options.no_ignore)
+        .git_exclude(!options.no_ignore)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | ".hg" | ".svn" | ".og" | ".ssh" | ".aws" | ".gnupg" | ".kube")
+                )
+        })
         .follow_links(false)
         .build();
     let parallel = budget.is_none()

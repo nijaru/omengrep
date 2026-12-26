@@ -6,7 +6,7 @@ expression: tree
 og 0.0.4
 Local semantic search for code and text
 
-Usage: og [FLAGS] [QUERY] [PATH] <SUBCOMMAND>
+Usage: og [FLAGS] [QUERY] [PATHS]… <SUBCOMMAND>
 
 Commands:
   build    Build or update index
@@ -17,10 +17,14 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Arguments:
-  [QUERY]  Words or identifier to search for
-  [PATH]   Directory or file to search (default: current directory)
+  [QUERY]   Words or identifier to search for
+  [PATHS]…  Files or directories to search (default: current directory; - reads
+            stdin)
 
 Flags:
+      --hidden             Include hidden files and directories in a one-off
+                           search
+      --no-ignore          Disregard ignore files in a one-off search
   -n <NUM_RESULTS>         Number of results
                            (default: 10)
   -j, --json               JSON output
@@ -30,6 +34,8 @@ Flags:
       --no-content         JSON output without source content
   -q, --quiet              Suppress progress
   -t, --type <TYPE>        Filter file types (py,js,ts)
+  -g, --glob <GLOB>        Match paths by glob; prefix with ! to exclude
+                           (repeatable)
       --exclude <EXCLUDE>  Exclude glob patterns
       --code-only          Exclude docs (md, txt, rst)
       --no-semantic        Keyword-only search (no embedding model)
@@ -60,6 +66,8 @@ Flags:
       --no-content         JSON output without source content
   -q, --quiet              Suppress progress
   -t, --type <TYPE>        Filter file types (py,js,ts)
+  -g, --glob <GLOB>        Match paths by glob; prefix with ! to exclude
+                           (repeatable)
       --exclude <EXCLUDE>  Exclude glob patterns
       --code-only          Exclude docs (md, txt, rst)
       --no-semantic        Keyword-only search (no embedding model)

@@ -323,10 +323,10 @@ fn cold_file_search_does_not_index_the_parent() {
     std::fs::write(&file, "fn main() {}").unwrap();
 
     og().env_remove("OG_AUTO_BUILD")
-        .args(["-q", "query", file.to_str().unwrap()])
+        .args(["-q", "--no-semantic", "main", file.to_str().unwrap()])
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("search a directory"));
+        .success()
+        .stdout(predicate::str::contains("fn main"));
     assert!(!tmp.path().join(".og").exists());
 }
 
