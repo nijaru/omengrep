@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Retrieval quality eval: qrels MRR + Recall@k per engine config.
 
-Each config indexes an identical corpus copy (old and new og share .og/).
+Each config indexes an identical corpus copy with its own index.
 Identity key: (file, name). Usage:
   eval.py qrels.json name:binary:corpus[:extra-args...] [...]
 Example:

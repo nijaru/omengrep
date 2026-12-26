@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BM25/hybrid parity: old og (omendb) vs new og (owned storage) top-k overlap.
 
-Both binaries index identical corpora in separate dirs (both use .og/).
+Both binaries index identical corpora in separate directories.
 Identity key: (file, name). Reports top-5/top-10 overlap per query +
 means, sliced by identifier vs NL queries. og-only numbers.
 Usage: parity.py <old_dir> <new_dir>

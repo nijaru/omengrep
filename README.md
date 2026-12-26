@@ -33,12 +33,12 @@ cargo install --locked --path .  # installs og
 
 The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it, and `og model install` downloads the model ahead of time.
 
-**Upgrading an index created before schema 7?** Run `og build` (or `og build --no-semantic`) at the project root to recreate an incompatible index.
+**Upgrading from a checkout-local index?** `og` ignores existing `.og/` directories and leaves them untouched. Search again or run `og build` to create a new index in your user cache.
 
 ## Usage
 
 ```bash
-og "query" [path]              # Search; index a small directory on first use
+og "query" [paths...]          # Search; index a small directory on first use
 og build [path]                # Build, warm, or repair an index explicitly
 og similar 'file.rs#func_name' # Find code similar to a named block
 og similar file.rs:42          # Find code similar to a specific line (1-based)
@@ -46,6 +46,12 @@ og status [path]               # Index health: freshness, size, corruption
 og clean [path]                # Delete the nearest index's generated data
 og model status                # Show embedding model status
 og model install               # Download the embedding model
+
+og "retry policy" src docs     # Rank both paths together
+og "timeout" settings.toml     # Search a single file
+git diff | og "migration" -    # Read stdin explicitly
+og -g '*.rs' -g '!tests/**' "retry" .
+og --hidden --no-ignore "timeout" config
 
 # Options
 og -n 5 "error handling" .     # Limit to 5 results
@@ -64,9 +70,13 @@ og build --no-semantic .       # Explicit keyword-only build
 
 A query uses the nearest enclosing index if there is one. Otherwise, it indexes the requested directory (the current directory by default), up to 4,000 scanned entries and 32 MiB of candidate files. For a larger tree, your home directory, or a filesystem root, narrow the path or run `og build` explicitly. A single-file scope never triggers an index build in its parent. Set `OG_AUTO_BUILD=0` to disable first-search indexing. Keyword-only searches build and refresh the catalog without the model. A later semantic search fills in missing vectors without rereading unchanged source.
 
+Unindexed files and explicit stdin (`-`) use temporary storage. Each input must be UTF-8 text without NUL bytes, up to 1,000,000 bytes. Piping data without `-` does not change the search scope.
+
+Directory searches skip hidden and ignored files by default. `--hidden` includes hidden entries; `--no-ignore` disables ignore rules. Both use a temporary index with the same first-search size limits and leave the normal cache unchanged. Directory walks still skip binary files, version control metadata and sensitive paths such as `.ssh` and `.env.*`.
+
 `og similar` requires an existing index. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
 
-Path, type, exclude, and regex filters apply before the result limit. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
+Path, type, glob, exclude, and regex filters apply before the result limit, which is shared across paths. Repeat `-g` to include patterns or prefix a pattern with `!` to exclude it. The last matching pattern wins. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
 Text output and `-l` print paths you can open from your current directory. JSON results include an absolute `root` and a `file` relative to it. Lines are 1-based. Search previews favor an exact phrase or a cluster of query terms and link to the first line shown. Search JSON keeps the full block and its original range. Human-readable results escape embedded control characters. Color is enabled on terminals; use `NO_COLOR=1` to disable it or `CLICOLOR_FORCE=1` to keep it in a pipe.
 
@@ -110,10 +120,12 @@ For multiword searches, `og` combines keyword rankings with reciprocal rank fusi
 
 Everything runs locally on CPU; no server, no daemon.
 
-## Index format (`.og/`)
+## Index cache
+
+`og status` shows the cache path. Each canonical directory gets a separate index containing source text and, for semantic search, vectors. Set `OG_CACHE_DIR` to a private directory outside the searched tree to choose the cache location. Otherwise `og` uses `$XDG_CACHE_HOME/omengrep` when absolute, falling back to `~/Library/Caches/omengrep` on macOS, `~/.cache/omengrep` on Linux or `%LOCALAPPDATA%\\omengrep` on Windows.
 
 ```text
-.og/
+<cache>/<root hash>/
 ├── LOCK                     # writer lock (retained by og clean)
 ├── CURRENT                  # pointer file: published generation name
 └── generations/
@@ -125,7 +137,7 @@ Everything runs locally on CPU; no server, no daemon.
 
 Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Incremental builds compare file metadata first (including change time on Unix), then read only new or changed files. Keyword-only builds can leave vectors pending; semantic search fills them in before retrieving vector matches.
 
-You can delete current and legacy index data with `og clean`; rebuild when you want to search again.
+`og clean [path]` removes the nearest cached index, leaving its writer lock. It never deletes checkout-local `.og/` directories.
 
 ## Benchmarks
 

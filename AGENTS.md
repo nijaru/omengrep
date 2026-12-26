@@ -22,7 +22,7 @@ cargo test                            # Run tests
 Build: Scan -> Extract -> Catalog (SQLite FTS5); optional embedding -> Vectors (mmap fp16)
 Search: BM25 + trigram + optional exact vector scan -> Shortlist -> Lexical boosts + semantic score -> Results
 
-Index generations (.og/):
+Index generations (user cache keyed by canonical root; never use checkout `.og/`):
 - Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically.
 - An opened `src/index/snapshot.rs` snapshot keeps its catalog, manifest, and vector store together; never update published files in place.
 - Generation identity includes content, model, schema, and the pending vector count.
@@ -111,6 +111,8 @@ bench/              # Benchmarks and frozen corpora; not shipped in the package
 ## Key Behaviors
 
 - First text search auto-indexes a bounded directory if no enclosing index exists. `OG_AUTO_BUILD=0` disables this; use `og build` for larger scopes.
+- `OG_CACHE_DIR` overrides the cache base. Keep it outside the indexed tree. `og status` reports the selected cache.
+- Multiple paths share a result limit. Unindexed files, explicit stdin (`-`), `--hidden` and `--no-ignore` use temporary snapshots.
 - Auto-update: search detects stale files and re-indexes before searching
 - Use `og build --force` for a full rebuild.
 - Model identity pins the vector space: query embedding always uses the manifest's model; model/schema change forces full rebuild
