@@ -209,8 +209,7 @@ fn preview_start(content: &str, limit: usize, terms: &HashSet<String>) -> usize 
 }
 
 fn query_highlight_terms(query: &str) -> HashSet<String> {
-    let split = crate::tokenize::split_identifiers(query);
-    let expanded = crate::synonyms::expand_query(&split);
+    let expanded = crate::synonyms::QueryTerms::new(query).text;
     crate::tokenize::extract_terms(&expanded)
         .into_iter()
         .filter(|term| term.len() >= 3)

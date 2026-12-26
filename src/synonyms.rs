@@ -264,43 +264,133 @@ static SYNONYMS: &[(&str, &[&str])] = &[
     ("throttle", &["ratelimit", "limit", "backoff", "slow"]),
 ];
 
-/// Expand BM25 query text with code vocabulary synonyms.
-///
-/// Takes the output of `split_identifiers` (original text + camelCase splits),
-/// extracts lowercase terms, looks up each in the synonym table, and appends
-/// any synonyms not already present in the text.
-pub fn expand_query(text: &str) -> String {
-    let terms = crate::tokenize::extract_terms(text);
-    let text_lower = text.to_lowercase();
+/// Keep the original spelling for FTS. Only multi-word queries get
+/// inflections; a bare identifier should retain its literal meaning.
+pub(crate) struct QueryTerms<'a> {
+    pub original: &'a str,
+    pub text: String,
+    groups: Vec<Vec<String>>,
+}
 
-    let mut additions: Vec<&'static str> = Vec::new();
-    for term in &terms {
-        for &(key, synonyms) in SYNONYMS {
-            if term == key {
-                for &syn in synonyms {
-                    if !text_lower.contains(syn) {
-                        additions.push(syn);
-                    }
-                }
-                break;
+fn singular(word: &str) -> Option<String> {
+    if word.len() < 5 || !word.is_ascii() {
+        return None;
+    }
+    if let Some(stem) = word.strip_suffix("ies") {
+        return Some(format!("{stem}y"));
+    }
+    word.strip_suffix('s')
+        .filter(|base| !base.ends_with(['s', 'u', 'i']))
+        .map(str::to_owned)
+}
+
+impl<'a> QueryTerms<'a> {
+    pub fn new(query: &'a str) -> Self {
+        use std::collections::HashSet;
+        let mut text = crate::tokenize::split_identifiers(query);
+        let terms = crate::tokenize::extract_terms(&text);
+        let task = query.split_whitespace().nth(1).is_some() && (2..=24).contains(&terms.len());
+        let mut seen: HashSet<_> = terms.iter().cloned().collect();
+        let mut groups = Vec::new();
+        for term in terms {
+            let mut forms = vec![term.clone()];
+            if let Some((_, synonyms)) = SYNONYMS.iter().find(|(key, _)| *key == term) {
+                forms.extend(synonyms.iter().map(|s| s.to_string()));
             }
+            if task {
+                forms.extend(singular(&term));
+                let related: &[&str] = match term.as_str() {
+                    "vectors" | "vector" => &["embed", "embedding", "embeddings"],
+                    "embedding" | "embeddings" => &["vector", "vectors", "embed"],
+                    "missing" => &["pending"],
+                    "cleanup" => &["gc", "prune"],
+                    "combine" => &["merge", "fuse"],
+                    _ => &[],
+                };
+                forms.extend(related.iter().map(|s| s.to_string()));
+            }
+            for form in forms.iter().skip(1) {
+                if seen.insert(form.clone()) {
+                    text.push(' ');
+                    text.push_str(form);
+                }
+            }
+            if task && term.len() >= 3 {
+                groups.push(forms);
+            }
+        }
+        Self {
+            original: query,
+            text,
+            groups,
         }
     }
 
-    if additions.is_empty() {
-        return text.to_string();
+    pub fn is_task(&self) -> bool {
+        self.groups.len() >= 2
     }
 
-    // Deduplicate preserving first occurrence
-    let mut seen = std::collections::HashSet::new();
-    additions.retain(|s| seen.insert(*s));
-
-    format!("{text} {}", additions.join(" "))
+    /// Every component must match, with evidence from at least two
+    /// different query words. One broad synonym list isn't enough.
+    pub fn covers_name(&self, name: &str) -> bool {
+        if !self.is_task() {
+            return false;
+        }
+        let parts = crate::tokenize::extract_terms(name);
+        if parts.len() < 2 {
+            return false;
+        }
+        let mut matched = None;
+        let mut distinct = false;
+        for part in parts {
+            let base = singular(&part);
+            // Literal matches take precedence when two groups share
+            // an alias (e.g. "auth login" matches both words directly).
+            let Some(idx) = self
+                .groups
+                .iter()
+                .position(|forms| forms[0] == part)
+                .or_else(|| {
+                    self.groups.iter().position(|forms| {
+                        forms.contains(&part) || base.as_ref().is_some_and(|b| forms.contains(b))
+                    })
+                })
+            else {
+                return false;
+            };
+            distinct |= matched.is_some_and(|m| m != idx);
+            matched = Some(idx);
+        }
+        distinct
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn expand_query(query: &str) -> String {
+        QueryTerms::new(query).text
+    }
+
+    #[test]
+    fn independent_words_are_required_for_compound_name_credit() {
+        let terms = QueryTerms::new("auth login");
+        assert!(terms.covers_name("authLogin"));
+        assert!(!QueryTerms::new("file metadata").covers_name("read_write"));
+        assert!(!terms.covers_name("auth_login_fixture"));
+        assert!(!QueryTerms::new("missing_vectors").covers_name("embed_pending"));
+        assert!(QueryTerms::new("fill missing vectors").covers_name("embed_pending"));
+    }
+
+    #[test]
+    fn plural_forms_preserve_literals_and_avoid_status_or_class() {
+        let text = expand_query("policies tokens status class");
+        let words: Vec<_> = text.split_whitespace().collect();
+        for term in ["policies", "policy", "tokens", "token"] {
+            assert!(words.contains(&term));
+        }
+        assert!(!words.contains(&"statu") && !words.contains(&"clas"));
+    }
 
     #[test]
     fn expands_auth() {

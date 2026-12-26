@@ -16,6 +16,32 @@ fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn task_vocabulary_finds_compound_symbols_without_a_model() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("main.rs"),
+        "fn gc_generations() {}\nfn cleanup() {}\nfn gc_cache() {}\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["cleanup obsolete generation", "--no-semantic", "-n", "1"],
+        vec![
+            "explore",
+            "cleanup obsolete generation",
+            "--no-semantic",
+            "-n",
+            "1",
+        ],
+    ] {
+        let hits = run(root, &args, 0);
+        assert_eq!(hits[0]["name"], "gc_generations");
+    }
+    let hits = run(root, &["cleanup", "--no-semantic", "-n", "1"], 0);
+    assert_eq!(hits[0]["name"], "cleanup");
+}
+
+#[test]
 fn live_code_outranks_fixture_copies_before_limiting() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -88,9 +88,6 @@ pub(crate) fn search_with_signal(
         return Ok((Vec::new(), false));
     }
     let conn = index.catalog();
-    // Rerank before applying the display limit. A small -n should not
-    // eliminate candidates before name, source and content signals apply.
-    let shortlist = k.max(32);
     let pool = fetch_k(k).max(100);
     let eligible = Candidates::new(conn, filters, scope, None)?;
     if eligible.is_empty() {
@@ -100,10 +97,11 @@ pub(crate) fn search_with_signal(
     if definitions.len() == k {
         return Ok((hydrate(conn, definitions, |_| MatchTier::Exact)?, true));
     }
-    let split = crate::tokenize::split_identifiers(query);
-    let expanded = crate::synonyms::expand_query(&split);
-
-    let bm25_hits = bm25_search(conn, &expanded, pool, &eligible)?;
+    let terms = crate::synonyms::QueryTerms::new(query);
+    // A compound symbol can match every concept but fall outside the
+    // first page of RRF results when it uses different vocabulary.
+    let shortlist = k.max(if terms.is_task() { 64 } else { 32 });
+    let bm25_hits = bm25_search(conn, &terms.text, pool, &eligible)?;
     let trigram_hits = trigram_search(conn, query, pool, &eligible)?;
     let vector_hits = if with_semantic {
         index.rank_vectors(query, pool, |id| eligible.contains(id))?
@@ -133,7 +131,7 @@ pub(crate) fn search_with_signal(
             MatchTier::Semantic
         }
     })?;
-    crate::boost::boost_results(&mut discovered, query);
+    crate::boost::boost_results(&mut discovered, &terms);
     discovered.truncate(k - definitions.len());
     let mut results = hydrate(conn, definitions, |_| MatchTier::Exact)?;
     results.extend(discovered);
@@ -190,7 +188,7 @@ pub(crate) fn similar_filtered(
 
     let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
     let mut results = hydrate(conn, fused, |_| MatchTier::Semantic)?;
-    crate::boost::boost_results(&mut results, &ref_name);
+    crate::boost::boost_results(&mut results, &crate::synonyms::QueryTerms::new(&ref_name));
     Ok(results)
 }
 

@@ -16,7 +16,8 @@ use crate::types::SearchResult;
 ///
 /// Prefer working implementations over supporting test and fixture
 /// material unless the query asks for it. Never exclude a candidate.
-pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
+pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonyms::QueryTerms<'_>) {
+    let query = terms.original;
     if results.is_empty() || query.is_empty() {
         return;
     }
@@ -133,12 +134,18 @@ pub(crate) fn boost_results(results: &mut [SearchResult], query: &str) {
             }
         }
 
+        // Require independent evidence for a whole compound name, not
+        // a single generic synonym shared by many implementations.
+        if !is_code_query
+            && matches!(block_type.as_str(), "function" | "method" | "class")
+            && terms.covers_name(&r.name)
+        {
+            boost *= 2.5;
+        }
+        boost = boost.min(4.0);
         if !wants_support {
             boost *= support_weight(&r.file);
         }
-
-        // Cap at 4x
-        boost = boost.min(4.0);
 
         r.score *= boost as f32;
     }
