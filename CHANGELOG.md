@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Searches recover when a concurrent `og clean` removes the index during opening. `og clean` also accepts the former root of a moved or deleted project.
+- Large builds and refreshes now read changed files in batches. Directory scans skip files with NUL bytes anywhere in the content.
+- `og model install` can repair a damaged cached model.
+
 - Default previews now show up to three lines with shared indentation removed. Text results use shorter nearby paths and omit redundant file labels and timing summaries. Use `-C 5` for longer previews or `-C 0` for headers only.
 
 - Recognize phrases like `sign out` and `look up` before expanding individual words, reduce matches from question words alone, and favor files named for the requested subsystem.

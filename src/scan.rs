@@ -209,16 +209,12 @@ pub(crate) struct SourceFile {
     pub fingerprint: Fingerprint,
 }
 
+#[derive(Default)]
 pub(crate) struct Changes {
     pub changed: Vec<SourceFile>,
     pub removed: Vec<String>,
     pub unchanged: usize,
-}
-
-impl Changes {
-    pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.removed.is_empty()
-    }
+    pending: std::vec::IntoIter<Candidate>,
 }
 
 impl Plan {
@@ -235,31 +231,86 @@ impl Plan {
         Ok(false)
     }
 
-    /// Only candidates with a differing or missing fingerprint are read.
-    pub fn load(self) -> Result<Changes> {
+    /// Bounded first searches and one-off walks consume their entire plan
+    /// before loading a model. Explicit builds and refreshes stream batches
+    /// in catalog insertion order so memory doesn't scale with source bytes.
+    pub fn load(mut self) -> Result<Changes> {
+        self.candidates
+            .sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
         let mut changes = Changes {
-            changed: Vec::new(),
+            pending: self.candidates.into_iter(),
             removed: self.removed,
             unchanged: self.unchanged,
+            changed: Vec::new(),
         };
+        changes.read_batch(self.bounded)?;
+        Ok(changes)
+    }
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn from_files(changed: Vec<SourceFile>) -> Self {
+        Self {
+            changed,
+            ..Self::default()
+        }
+    }
+
+    pub fn candidates(&self) -> usize {
+        self.changed.len() + self.pending.len()
+    }
+
+    /// Release the current batch and skip any untracked non-text batches.
+    pub fn advance(&mut self) -> Result<bool> {
+        self.changed.clear();
+        self.removed.clear();
+        self.read_batch(false)?;
+        Ok(!self.is_empty())
+    }
+
+    fn read_batch(&mut self, bounded: bool) -> Result<()> {
+        const BATCH_BYTES: i64 = 8 * 1024 * 1024;
+        while self.pending.len() > 0 {
+            let mut bytes = 0;
+            let mut files = Vec::new();
+            for file in self.pending.by_ref() {
+                bytes += file.fingerprint.size;
+                files.push(file);
+                if !bounded && (bytes >= BATCH_BYTES || files.len() >= 256) {
+                    break;
+                }
+            }
+            self.read_files(files, bounded)?;
+            if !self.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_files(&mut self, candidates: Vec<Candidate>, bounded: bool) -> Result<()> {
         let read = |file: Candidate| {
-            let source = read_text(&file, self.bounded)?;
+            let source = read_text(&file, bounded)?;
             Ok::<_, anyhow::Error>((file, source))
         };
-        let files = if self.candidates.len() <= 1 {
-            self.candidates
+        let files = if candidates.len() <= 1 {
+            candidates
                 .into_iter()
                 .map(read)
                 .collect::<Result<Vec<_>>>()?
         } else {
-            self.candidates
+            candidates
                 .into_par_iter()
                 .map(read)
                 .collect::<Result<Vec<_>>>()?
         };
         for (file, source) in files {
             if let Some(source) = source {
-                changes.changed.push(SourceFile {
+                self.changed.push(SourceFile {
                     path: file.relative,
                     fingerprint: Fingerprint {
                         size: source.len() as i64,
@@ -268,10 +319,10 @@ impl Plan {
                     source,
                 });
             } else if file.tracked {
-                changes.removed.push(file.relative);
+                self.removed.push(file.relative);
             }
         }
-        Ok(changes)
+        Ok(())
     }
 }
 
@@ -474,7 +525,11 @@ fn read_source(input: impl Read, file_size: usize, limit: u64) -> std::io::Resul
     }
     if prefix.limit() == 0 {
         raw.reserve(file_size.saturating_sub(raw.len()));
+        let prefix_len = raw.len();
         reader.read_to_end(&mut raw)?;
+        if raw[prefix_len..].contains(&0) {
+            return Ok(None);
+        }
     }
     Ok(Some(raw))
 }
@@ -524,6 +579,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(text, bytes);
+        bytes[20_000] = 0;
+        assert!(
+            read_source(&bytes[..], bytes.len(), bytes.len() as u64 + 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -594,16 +655,22 @@ mod tests {
         for i in 0..count {
             std::fs::write(root.join(format!("src-{i}.rs")), "fn baseline() {}\n").unwrap();
         }
-        let initial = plan(root, Default::default(), None)
+        let mut initial = plan(root, Default::default(), None)
             .unwrap()
             .load()
             .unwrap();
         let fingerprint = initial.changed[0].fingerprint;
-        let mut previous: std::collections::HashMap<_, _> = initial
-            .changed
-            .into_iter()
-            .map(|file| (file.path, file.fingerprint))
-            .collect();
+        let mut previous = std::collections::HashMap::new();
+        assert!(initial.changed.len() < count);
+        loop {
+            for file in &initial.changed {
+                previous.insert(file.path.clone(), file.fingerprint);
+            }
+            if !initial.advance().unwrap() {
+                break;
+            }
+        }
+        assert_eq!(previous.len(), count);
         // Fill the prior generation to the existing-index threshold with
         // files in a directory that has since been removed.
         for i in count..PARALLEL_MIN_TRACKED {

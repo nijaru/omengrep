@@ -78,6 +78,33 @@ fn lock_writer(root: &Path, og_dir: &Path) -> Result<std::fs::File> {
 /// Clean the nearest published index, or a local interrupted build.
 /// A retained LOCK alone must not shadow an enclosing index.
 pub fn clean_nearest(start: &Path) -> Result<Option<PathBuf>> {
+    // Moved or deleted checkouts have no current directory to resolve.
+    // Resolve the surviving prefix (e.g. macOS /var -> /private/var),
+    // then look up ONLY the former root. A typo must not clean its parent.
+    if !start.try_exists()? {
+        let absolute = std::path::absolute(start)?;
+        let mut parent = absolute.as_path();
+        while !parent.try_exists()? {
+            parent = parent
+                .parent()
+                .context("cannot resolve former index root")?;
+        }
+        let tail = absolute.strip_prefix(parent)?;
+        anyhow::ensure!(
+            tail.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "use the former absolute index root without '..'"
+        );
+        let root = parent.canonicalize()?.join(tail);
+        let dir = cache::for_root(&root)?;
+        anyhow::ensure!(
+            dir.try_exists()?,
+            "no directory or cached index for {}",
+            start.display()
+        );
+        clean(&root, &dir)?;
+        return Ok(Some(dir));
+    }
     let start = build_root(start)?;
     let local = cache::for_root(&start)?;
     let root = if cache::entry(&local.join(GENERATIONS_DIR))?.is_some()
@@ -271,13 +298,12 @@ pub(crate) fn open_on_demand(
         return Ok(None);
     }
 
-    let lock = lock_writer(root, og_dir)?;
+    let _lock = lock_writer(root, og_dir)?;
     // Another process may have initialized this root during the scan.
     // Reuse its generation and pinned model, not our default model.
     if cache::entry(&og_dir.join(CURRENT_FILE))?.is_some() {
         drop(changes);
-        drop(lock);
-        return open_for_search_at(root, og_dir, quiet, models).map(Some);
+        return refresh_locked(root, og_dir, None, quiet, models).map(Some);
     }
     if !quiet {
         let n = changes.changed.len();
@@ -294,7 +320,7 @@ fn publish(
     root: &Path,
     og_dir: &Path,
     base: Option<Index>,
-    changes: scan::Changes,
+    mut changes: scan::Changes,
     embedder: Option<&dyn Embedder>,
     quiet: bool,
 ) -> Result<IndexStats> {
@@ -311,7 +337,7 @@ fn publish(
         let ignored = scan::count_ignore_files(root);
         eprintln!(
             "Scanned {} files ({ignored} ignore files in effect)",
-            changes.unchanged + changes.changed.len()
+            changes.unchanged + changes.candidates()
         );
     }
     if let Some(idx) = &base
@@ -323,11 +349,6 @@ fn publish(
         }
         return stats_from_conn(idx.catalog());
     }
-    let scan::Changes {
-        changed,
-        removed: mut deleted,
-        ..
-    } = changes;
 
     let dims = embedder.map_or_else(
         || base.as_ref().map_or(0, |idx| idx.manifest().dims),
@@ -348,8 +369,8 @@ fn publish(
         if !quiet {
             eprintln!(
                 "Updating {} changed, {} removed",
-                changed.len(),
-                deleted.len()
+                changes.candidates(),
+                changes.removed.len()
             );
         }
         std::fs::copy(base.generation_dir().join(CATALOG_FILE), &catalog_path)?;
@@ -367,11 +388,20 @@ fn publish(
         None
     };
 
-    deleted.sort_unstable();
-    for path in deleted {
-        remove_file(&conn, vectors.as_mut(), &path)?;
+    loop {
+        changes.removed.sort_unstable();
+        for path in changes.removed.drain(..) {
+            remove_file(&conn, vectors.as_mut(), &path)?;
+        }
+        store_files(
+            &conn,
+            vectors.as_mut(),
+            std::mem::take(&mut changes.changed),
+        )?;
+        if !changes.advance()? {
+            break;
+        }
     }
-    store_files(&conn, vectors.as_mut(), changed)?;
     if let (Some(model), Some(vectors)) = (embedder, vectors.as_mut()) {
         embed_pending(&conn, vectors, model)?;
     }
@@ -468,29 +498,31 @@ fn publish(
 /// reusable only if its generation is still current and we did not wait
 /// behind a competing writer.
 pub fn open_fresh(index_root: &Path, quiet: bool) -> Result<Index> {
-    open_for_search(&build_root(index_root)?, quiet, None)
+    open_for_search(&build_root(index_root)?, quiet, None)?
+        .context("no index found — run 'og build' first")
 }
 
+/// A concurrent clean can retire CURRENT after discovery. Report that as
+/// a cache miss, not corruption. Never rebuild an ancestor on a miss.
 pub(crate) fn open_for_search(
     index_root: &Path,
     quiet: bool,
     models: Option<&QueryModels>,
-) -> Result<Index> {
-    open_for_search_at(index_root, &cache::for_root(index_root)?, quiet, models)
-}
-
-fn open_for_search_at(
-    index_root: &Path,
-    og_dir: &Path,
-    quiet: bool,
-    models: Option<&QueryModels>,
-) -> Result<Index> {
-    let idx = Index::open_at(index_root, og_dir)?;
-    let changes = source_plan(index_root, Some(&idx))?.load()?;
-    if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
-        return Ok(idx.with_models(models));
-    }
-    refresh(index_root, og_dir, idx, changes, quiet, models)
+) -> Result<Option<Index>> {
+    let dir = cache::for_root(index_root)?;
+    let pending = match Index::open_at(index_root, &dir) {
+        Ok(idx) => {
+            let changes = source_plan(index_root, Some(&idx))?.load()?;
+            if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
+                return Ok(Some(idx.with_models(models)));
+            }
+            Some((idx, changes))
+        }
+        // Retry once under the writer lock, even when a rebuild published
+        // the same generation name. Real open errors propagate below.
+        Err(_) => None,
+    };
+    refresh(index_root, &dir, pending, quiet, models)
 }
 
 fn needs_vectors(index: &Index, semantic: bool) -> bool {
@@ -500,11 +532,10 @@ fn needs_vectors(index: &Index, semantic: bool) -> bool {
 fn refresh(
     index_root: &Path,
     og_dir: &Path,
-    mut idx: Index,
-    mut changes: scan::Changes,
+    pending: Option<(Index, scan::Changes)>,
     quiet: bool,
     models: Option<&QueryModels>,
-) -> Result<Index> {
+) -> Result<Option<Index>> {
     let lock = open_writer_lock(index_root, og_dir)?;
     let waited = match lock.try_lock() {
         Ok(()) => false,
@@ -514,18 +545,39 @@ fn refresh(
         }
         Err(e) => return Err(e).context("locking index for refresh"),
     };
-    if waited
-        || current_generation(og_dir)?
-            .as_deref()
-            .map(std::ffi::OsStr::new)
-            != idx.generation_dir().file_name()
-    {
-        idx = Index::open_at(index_root, og_dir)?;
-        changes = source_plan(index_root, Some(&idx))?.load()?;
-        if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
-            return Ok(idx.with_models(models));
-        }
+    if cache::entry(&og_dir.join(CURRENT_FILE))?.is_none() {
+        return Ok(None);
     }
+    let pending = if waited { None } else { pending };
+    refresh_locked(index_root, og_dir, pending, quiet, models).map(Some)
+}
+
+/// Caller owns LOCK. Discard an optimistic scan if its generation changed.
+fn refresh_locked(
+    index_root: &Path,
+    og_dir: &Path,
+    pending: Option<(Index, scan::Changes)>,
+    quiet: bool,
+    models: Option<&QueryModels>,
+) -> Result<Index> {
+    let (idx, changes) = match pending {
+        Some((idx, changes))
+            if current_generation(og_dir)?
+                .as_deref()
+                .map(std::ffi::OsStr::new)
+                == idx.generation_dir().file_name() =>
+        {
+            (idx, changes)
+        }
+        _ => {
+            let idx = Index::open_at(index_root, og_dir)?;
+            let changes = source_plan(index_root, Some(&idx))?.load()?;
+            if changes.is_empty() && !needs_vectors(&idx, models.is_some()) {
+                return Ok(idx.with_models(models));
+            }
+            (idx, changes)
+        }
+    };
     let model = models
         .map(|models| idx.model_for_update(models))
         .transpose()?;
@@ -559,10 +611,8 @@ fn current_generation(og_dir: &Path) -> Result<Option<String>> {
 fn store_files(
     conn: &rusqlite::Connection,
     mut vectors: Option<&mut VectorWriter>,
-    mut files: Vec<scan::SourceFile>,
+    files: Vec<scan::SourceFile>,
 ) -> Result<()> {
-    // Stable insertion order makes score ties reproducible across fresh builds.
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let parsed: Vec<_> = files
         .into_par_iter()
         .map_init(crate::extract::Extractor::new, |extractor, file| {
@@ -689,6 +739,24 @@ mod tests {
     use crate::retrieve;
 
     #[test]
+    fn clean_between_discovery_and_refresh_returns_a_cache_miss() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let file = root.join("sample.rs");
+        std::fs::write(&file, "fn original() {}")?;
+        build(&root, &DeterministicEmbedder::default(), true)?;
+        let original = Index::open(&root)?;
+        std::fs::write(&file, "fn changed() {}")?;
+        let pending = source_plan(&root, Some(&original))?.load()?;
+        let cache = crate::index::clean_nearest(&root)?.unwrap();
+        assert!(refresh(&root, &cache, Some((original, pending)), true, None)?.is_none());
+        assert!(crate::index::open_for_search(&root, true, None)?.is_none());
+        assert!(!cache.join("CURRENT").exists());
+        std::fs::remove_dir_all(cache)?;
+        Ok(())
+    }
+
+    #[test]
     fn refresh_discards_plan_when_another_writer_publishes() {
         let dir = tempfile::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
@@ -707,7 +775,9 @@ mod tests {
         let current = Index::open(root).unwrap();
         assert_ne!(original.generation_dir(), current.generation_dir());
         let cache = crate::index::cache_dir(root).unwrap();
-        let refreshed = refresh(root, &cache, original, pending, true, None).unwrap();
+        let refreshed = refresh(root, &cache, Some((original, pending)), true, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(refreshed.generation_dir(), current.generation_dir());
         let hits = retrieve::search(&refreshed, "published_later", 1, false).unwrap();
         assert_eq!(hits[0].name, "published_later");

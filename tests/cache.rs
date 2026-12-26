@@ -98,6 +98,54 @@ fn nearest_published_root_wins_even_after_clean() {
 }
 
 #[test]
+fn clean_after_move_only_removes_the_former_root() {
+    let tmp = tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let parent = tmp.path().join("project");
+    let old = parent.join("nested").join("src");
+    let new = parent.join("moved");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("sample.txt"), "needle").unwrap();
+    for root in [&parent, &old] {
+        og(root, &cache)
+            .args(["build", "--no-semantic"])
+            .assert()
+            .success();
+    }
+    fs::rename(parent.join("nested"), &new).unwrap();
+    let new = new.join("src");
+    og(&new, &cache)
+        .args(["build", "--no-semantic"])
+        .assert()
+        .success();
+    og(&parent, &cache)
+        .arg("clean")
+        .arg(&old)
+        .assert()
+        .success()
+        .stdout(contains("Removed index data"));
+    for root in [&parent, &new] {
+        og(root, &cache)
+            .arg("status")
+            .assert()
+            .success()
+            .stdout(contains(format!(
+                "Index root:    {}\n",
+                root.canonicalize().unwrap().display()
+            )));
+    }
+    fs::create_dir_all(&old).unwrap();
+    og(&old, &cache)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "Index root:    {}\n",
+            parent.canonicalize().unwrap().display()
+        )));
+}
+
+#[test]
 fn ephemeral_snapshot_never_publishes_to_the_user_cache() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("input");

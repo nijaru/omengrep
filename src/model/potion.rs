@@ -127,9 +127,22 @@ impl PotionEmbedder {
     /// Resolve the default model directory, downloading to the hf-hub cache
     /// on first use. Errors carry actionable messages for offline users.
     pub fn load_default() -> Result<Self> {
-        let dir = download_default_model()
+        let dir = download_default_model(false)
             .context("embedding model unavailable; use --no-semantic for keyword search or run 'og model install' with network")?;
-        Self::load_dir(&dir)
+        Self::load_dir(&dir).context("cached model unreadable; run 'og model install' to repair it")
+    }
+
+    /// Explicit installation can replace a damaged cached download.
+    /// Ordinary searches and status never redownload an existing snapshot.
+    pub fn install_default() -> Result<Self> {
+        if let Some(dir) = default_model_cached() {
+            match Self::load_dir(&dir) {
+                Ok(model) => return Ok(model),
+                Err(err) => eprintln!("Repairing cached model: {err:#}"),
+            }
+        }
+        let dir = download_default_model(true)?;
+        Self::load_dir(&dir).context("downloaded model unreadable")
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -267,14 +280,14 @@ pub fn default_model_cached() -> Option<PathBuf> {
         .then_some(dir)
 }
 
-fn download_default_model() -> Result<PathBuf> {
-    if let Some(dir) = default_model_cached() {
+fn download_default_model(repair: bool) -> Result<PathBuf> {
+    if !repair && let Some(dir) = default_model_cached() {
         return Ok(dir);
     }
 
     let cache = hf_hub::Cache::from_env();
     eprintln!(
-        "Downloading embedding model {DEFAULT_REPO} (~33 MB, first use) to {}",
+        "Downloading embedding model {DEFAULT_REPO} (~33 MB) to {}",
         cache.path().display()
     );
     let api = hf_hub::api::sync::ApiBuilder::from_cache(cache)
@@ -282,7 +295,12 @@ fn download_default_model() -> Result<PathBuf> {
         .context("creating HF API client (offline?)")?;
     let repo = api.repo(default_repo());
     for name in MODEL_FILES {
-        repo.get(name).with_context(|| {
+        let file = if repair {
+            repo.download(name)
+        } else {
+            repo.get(name)
+        };
+        file.with_context(|| {
             format!("downloading {name} from {DEFAULT_REPO}; run 'og model install' with network to prefetch")
         })?;
     }

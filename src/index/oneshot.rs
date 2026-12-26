@@ -89,11 +89,7 @@ fn search_files(
     }
     let dir = scratch.tempdir()?;
     let model = models.map(QueryModels::load).transpose()?;
-    let changes = scan::Changes {
-        changed: files,
-        removed: Vec::new(),
-        unchanged: 0,
-    };
+    let changes = scan::Changes::from_files(files);
     index::publish(&root, dir.path(), None, changes, model, true)?;
     let index = Index::open_at(&root, dir.path())?.with_models(models);
     let (hits, lexical) =

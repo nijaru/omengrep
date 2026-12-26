@@ -1,6 +1,6 @@
 //! og model: status/install for the default embedding model.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use omengrep::model::Embedder as _;
 use omengrep::model::potion;
@@ -10,8 +10,9 @@ pub fn status() -> Result<()> {
     // local cache check; the full load (for dims/vocab) only happens when
     // the files are already on disk.
     match potion::default_model_cached() {
-        Some(_) => {
-            let p = potion::PotionEmbedder::load_default()?;
+        Some(dir) => {
+            let p = potion::PotionEmbedder::load_dir(&dir)
+                .context("cached model unreadable; run 'og model install' to repair it")?;
             println!(
                 "default: {} (dims {}, vocab {})",
                 p.id(),
@@ -30,7 +31,7 @@ pub fn status() -> Result<()> {
 }
 
 pub fn install() -> Result<()> {
-    let p = potion::PotionEmbedder::load_default()?;
+    let p = potion::PotionEmbedder::install_default()?;
     println!(
         "installed: {} (dims {}, vocab {})",
         p.id(),

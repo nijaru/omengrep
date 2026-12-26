@@ -149,6 +149,27 @@ fn incremental_deletion_removes_blocks() {
 }
 
 #[test]
+fn multi_batch_refresh_handles_binary_gaps_and_late_deletions() {
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
+    for n in 0..520 {
+        write(&root.join(format!("item{n:03}.txt")), "source");
+    }
+    index::build_lexical(root, true, Incremental::Auto).unwrap();
+    assert_eq!(Index::open(root).unwrap().manifest().files, 520);
+    for n in 0..512 {
+        std::fs::write(root.join(format!("ignored{n:03}.txt")), b"binary\0").unwrap();
+    }
+    write(&root.join("item519.txt"), "latechange");
+    std::fs::write(root.join("item518.txt"), b"binary\0").unwrap();
+    let refreshed = index::open_fresh(root, true).unwrap();
+    assert_eq!(refreshed.manifest().files, 519);
+    let hits = retrieve::search(&refreshed, "latechange", 1, false).unwrap();
+    assert_eq!(hits[0].file, "item519.txt");
+    assert!(!refreshed.needs_update().unwrap());
+}
+
+#[test]
 fn generation_names_mix_model_identity() {
     // Same content, different models => different generation names; the
     // manifest in staging is published with the rename (never mutated in

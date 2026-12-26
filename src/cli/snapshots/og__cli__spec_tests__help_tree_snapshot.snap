@@ -120,7 +120,7 @@ Remove cached index data
 Usage: og clean [-q --quiet] [PATH]
 
 Arguments:
-  [PATH]  Directory
+  [PATH]  Directory or former index root after a move or deletion
           (default: .)
 
 Flags:

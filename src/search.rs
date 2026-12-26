@@ -102,13 +102,15 @@ fn search_resolved(
     if num_results == 0 || query.trim().is_empty() {
         return Ok((start, Vec::new(), false));
     }
-    let index_root = if let Some(root) = index::find_index_root(&start)? {
-        if snapshot
+    let found = index::find_index_root(&start)?;
+    if let Some(root) = found
+        && snapshot
             .as_ref()
             .is_none_or(|idx| Path::new(&idx.manifest().root) != root)
-        {
-            *snapshot = Some(index::open_for_search(root, quiet, models)?);
-        }
+    {
+        *snapshot = index::open_for_search(root, quiet, models)?;
+    }
+    let index_root = if let Some(root) = found.filter(|_| snapshot.is_some()) {
         root
     } else if start.is_file() {
         return index::oneshot::search(Some(&start), query, num_results, models, filters);
@@ -166,7 +168,8 @@ pub fn run_similar(
         .as_deref()
         .map_or(Ok(Scope::All), |path| Scope::within(index_root, path))?;
     let models = with_semantic.then(QueryModels::default);
-    let idx = index::open_for_search(index_root, quiet, models.as_ref())?;
+    let idx = index::open_for_search(index_root, quiet, models.as_ref())?
+        .context("index removed during search; run 'og build' first")?;
     let rel = abs
         .strip_prefix(index_root)?
         .to_str()

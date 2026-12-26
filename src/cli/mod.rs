@@ -192,7 +192,7 @@ struct Status {
 
 #[derive(Args)]
 struct Clean {
-    /// Directory
+    /// Directory or former index root after a move or deletion
     #[usage(default = ".")]
     path: PathBuf,
     /// Suppress the removal confirmation

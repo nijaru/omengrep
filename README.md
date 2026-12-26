@@ -31,7 +31,7 @@ git clone https://github.com/nijaru/omengrep && cd omengrep
 cargo install --locked --path .  # installs og
 ```
 
-The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it, and `og model install` downloads the model ahead of time.
+The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it without downloading. Run `og model install` to prefetch the model, resume an interrupted download, or repair an unreadable cached snapshot.
 
 **Upgrading from a checkout-local index?** `og` ignores existing `.og/` directories and leaves them untouched. Search again or run `og build` to create a new index in your user cache.
 
@@ -138,7 +138,7 @@ Everything runs locally on CPU; no server, no daemon.
 
 Builds publish atomically: a staging generation is completed, then `CURRENT` flips to it. Readers never see a partial index, and a killed build leaves the previous generation readable. Incremental builds compare file metadata first (including change time on Unix), then read only new or changed files. Keyword-only builds can leave vectors pending; semantic search fills them in before retrieving vector matches.
 
-`og clean [path]` removes the nearest cached index, leaving its writer lock. It never deletes checkout-local `.og/` directories.
+`og clean [path]` removes the nearest cached index, leaving its writer lock. It never deletes checkout-local `.og/` directories. If you move or delete a project, run `og clean /former/project/root` to remove its old cache. For a missing path, `og` checks only that exact root, never its parent.
 
 ## Benchmarks
 
