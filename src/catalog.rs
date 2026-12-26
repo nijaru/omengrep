@@ -14,7 +14,7 @@ use crate::types::{Block, block_text};
 /// Version 4 adds change timestamps, pending vectors, and source-span keys.
 /// Version 5 adds the file-local `relations` table (calls, imports,
 /// references) derived deterministically from file contents.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -33,7 +33,7 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     // SQLite database must not pass the generation's health check.
     for sql in [
         "SELECT path, size, mtime, ctime, hash FROM files LIMIT 0",
-        "SELECT id, file, block_type, name, start_line, end_line, content, skeleton, vector_pending FROM blocks LIMIT 0",
+        "SELECT id, file, block_type, name, start_line, end_line, start_byte, content, skeleton, vector_pending FROM blocks LIMIT 0",
         "SELECT rowid FROM block_fts WHERE block_fts MATCH 'check' LIMIT 0",
         "SELECT rowid FROM block_trigram WHERE block_trigram MATCH 'check' LIMIT 0",
         "SELECT file, name, kind, start_line, end_line, start_column, end_column, start_byte, end_byte FROM relations LIMIT 0",
@@ -63,6 +63,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             name TEXT NOT NULL,
             start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL,
+            start_byte INTEGER NOT NULL,
             content TEXT NOT NULL,
             skeleton TEXT NOT NULL,
             vector_pending INTEGER NOT NULL DEFAULT 1 CHECK(vector_pending IN (0, 1))
@@ -109,7 +110,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             start_byte INTEGER NOT NULL,
             end_byte INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_relations_file ON relations(file,kind,start_line);
+        CREATE INDEX IF NOT EXISTS idx_relations_file ON relations(file,kind,start_byte);
         CREATE INDEX IF NOT EXISTS idx_relations_name_kind ON relations(name, kind);
         "#,
     )?;
@@ -205,8 +206,8 @@ pub(crate) fn insert_file(
         let text = block_text(&block.block_type, &block.name, &block.content);
         let searchable = crate::tokenize::split_identifiers(&text);
         tx.execute(
-            "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content, skeleton)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content, skeleton, start_byte)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 block.id,
                 block.file,
@@ -216,6 +217,7 @@ pub(crate) fn insert_file(
                 block.end_line as i64,
                 block.content,
                 block.skeleton,
+                block.start_byte as i64,
             ],
         )?;
         let block_id = tx.last_insert_rowid();

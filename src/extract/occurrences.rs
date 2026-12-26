@@ -100,7 +100,7 @@ impl RelationCollector<'_> {
                     self.push(&callee, RelationKind::Call);
                 }
                 if IDENTIFIER_KINDS.contains(&current.kind())
-                    && cursor.field_name() != Some("name")
+                    && !is_declaration_name(&cursor)
                     && !self
                         .seen
                         .contains(&(current.start_byte(), current.end_byte(), "call"))
@@ -296,6 +296,27 @@ impl RelationCollector<'_> {
     }
 }
 
+fn is_declaration_name(cursor: &tree_sitter::TreeCursor<'_>) -> bool {
+    cursor.field_name() == Some("name")
+        && cursor.node().parent().is_some_and(|parent| {
+            let kind = parent.kind();
+            kind.ends_with("_declaration")
+                || kind.ends_with("_definition")
+                || kind.ends_with("_item")
+                || matches!(
+                    kind,
+                    "variable_declarator"
+                        | "function_expression"
+                        | "method"
+                        | "class"
+                        | "function"
+                        | "parameter"
+                        | "type_spec"
+                        | "short_var_declaration"
+                )
+        })
+}
+
 fn is_import_root(node: &tree_sitter::Node<'_>) -> bool {
     // `import` alone is the keyword child; roots carry a suffix or are
     // Rust's `use_declaration`.
@@ -319,22 +340,18 @@ fn leaf_identifier<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<
     if IDENTIFIER_KINDS.contains(&node.kind()) {
         return Some(node);
     }
-    for field in [
-        "name",
-        "field",
-        "property",
-        "attribute",
-        "selector",
-        "macro",
-    ] {
-        if let Some(child) = node.child_by_field_name(field)
-            && let Some(leaf) = leaf_identifier(child)
-        {
-            return Some(leaf);
+    // Computed calls (handlers[index](), factory()()) have no named
+    // callee. Visit their children normally, never guess from the last leaf.
+    let field = match node.kind() {
+        "scoped_identifier" | "qualified_name" | "member_access_expression" => "name",
+        "field_expression" | "selector_expression" => "field",
+        "member_expression" => "property",
+        "attribute" => "attribute",
+        "generic_function" => "function",
+        "parenthesized_expression" if node.named_child_count() == 1 => {
+            return leaf_identifier(node.named_child(0)?);
         }
-    }
-    // Composite callee (scoped_identifier, member_expression, ...): the
-    // last named child is the called leaf.
-    node.named_child(node.named_child_count().checked_sub(1)?.try_into().ok()?)
-        .and_then(leaf_identifier)
+        _ => return None,
+    };
+    leaf_identifier(node.child_by_field_name(field)?)
 }

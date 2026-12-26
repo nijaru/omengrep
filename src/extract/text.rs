@@ -170,6 +170,7 @@ fn append_passages(
                 block_type: kind.to_string(),
                 name: name.to_string(),
                 start_line: line,
+                start_byte: offset,
                 end_line: line + newlines - usize::from(passage.ends_with('\n')),
                 content: passage.to_string(),
                 skeleton: passage.to_string(),

@@ -159,6 +159,7 @@ impl Extractor {
                 block_type: kind.to_string(),
                 name: extract_name(&semantic_node, content_bytes),
                 start_line,
+                start_byte: start,
                 end_line: end_row - usize::from(node_text.ends_with('\n')),
                 content: node_text.to_string(),
                 skeleton: skeleton.unwrap_or_else(|| node_text.to_string()),
@@ -509,6 +510,40 @@ class DecoratedThing:
             names(&rels, RelationKind::Call),
             [("parseConfig", 2), ("Println", 2)]
         );
+    }
+
+    #[test]
+    fn computed_calls_do_not_call_the_subscript() {
+        for (file, source) in [
+            ("a.py", "handlers[index](payload)"),
+            ("a.js", "handlers[index](payload);"),
+            ("a.rs", "fn main(){ handlers[index](payload); }"),
+        ] {
+            let rels = Extractor::new().extract_relations(file, source).unwrap();
+            assert!(
+                names(&rels, RelationKind::Call).is_empty(),
+                "{file}: {rels:?}"
+            );
+            assert!(names(&rels, RelationKind::Reference).contains(&("index", 0)));
+        }
+    }
+
+    #[test]
+    fn qualified_values_are_references_but_declarations_are_not() {
+        let rels = Extractor::new()
+            .extract_relations(
+                "a.rs",
+                "fn refresh() {}\nfn run(){ let f=crate::refresh; crate::refresh(); }",
+            )
+            .unwrap();
+        assert_eq!(
+            names(&rels, RelationKind::Reference)
+                .into_iter()
+                .filter(|(name, _)| *name == "refresh")
+                .collect::<Vec<_>>(),
+            [("refresh", 1)]
+        );
+        assert_eq!(names(&rels, RelationKind::Call), [("refresh", 1)]);
     }
 
     #[test]

@@ -8,12 +8,9 @@
 //! `output::preview_start`), so trimming is a pure line-offset update.
 //!
 //! Selection is deterministic and input-order based:
-//! - The first input result is always preserved, even if its window
-//!   costs more than the budget (a budget of zero yields its single
-//!   best-match line).
-//! - Candidates are considered in two passes: first the highest-ranked
-//!   result for each distinct file, then the remaining results. This
-//!   encourages complementary files without re-ranking by score.
+//! - Prefer distinct files within each match tier. A positive budget
+//!   clips even a single oversized first line around the query. Zero
+//!   retains the best line for library callers.
 //! - A candidate whose final window overlaps an already selected window
 //!   in the same file is skipped; adjacent windows are allowed.
 //! - Token cost is approximate, `chars.div_ceil(4)` (the same estimate
@@ -75,9 +72,10 @@ pub(crate) fn select_limited(
         }
     }
     priority.extend(rest);
+    priority.sort_by_key(|&idx| results[idx].tier);
 
     let mut chosen: Vec<Option<SearchResult>> = vec![None; results.len()];
-    let mut taken: Vec<(&str, usize, usize)> = Vec::new();
+    let mut taken = Vec::new();
     let mut remaining = token_budget;
 
     for idx in priority {
@@ -87,22 +85,18 @@ pub(crate) fn select_limited(
         let result = &results[idx];
         let is_first = idx == 0;
 
-        let Some(content) = result.content.as_deref().filter(|c| !c.is_empty()) else {
+        let content = result.content.as_deref().unwrap_or_default();
+        if content.is_empty() {
             if !overlaps(&taken, result) {
+                taken.push((result.file.as_str(), extent(result)));
                 chosen[idx] = Some(result.clone());
             }
             continue;
-        };
+        }
         if !is_first && remaining == 0 {
             continue;
         }
-        let lines: Vec<&str> = content.lines().collect();
-        if lines.is_empty() {
-            if !overlaps(&taken, result) {
-                chosen[idx] = Some(result.clone());
-            }
-            continue;
-        }
+        let lines: Vec<_> = content.lines().collect();
 
         let anchor = anchor_line(&lines, &terms, &phrase);
         let min_lines = if token_budget == 0 {
@@ -123,14 +117,32 @@ pub(crate) fn select_limited(
                 window_range(&lines, anchor, remaining.saturating_mul(4), 1),
             );
             cost = estimate_tokens(trimmed.content.as_deref().unwrap_or_default());
-            if !is_first && cost > remaining {
-                continue;
+            if cost > remaining && token_budget > 0 {
+                if !is_first {
+                    continue;
+                }
+                let line = trimmed.content.as_deref().unwrap();
+                let cap = remaining.saturating_mul(4);
+                let lower = line.to_ascii_lowercase();
+                let pos = lower
+                    .find(query.trim().to_ascii_lowercase().as_str())
+                    .or_else(|| terms.iter().filter_map(|t| lower.find(t)).min())
+                    .unwrap_or(0);
+                let skip = line[..pos]
+                    .chars()
+                    .count()
+                    .saturating_sub(cap / 4)
+                    .min(line.chars().count().saturating_sub(cap));
+                let offset = line.char_indices().nth(skip).unwrap().0;
+                trimmed.start_byte = trimmed.start_byte.map(|b| b + offset);
+                trimmed.content = Some(line[offset..].chars().take(cap).collect());
+                cost = remaining;
             }
         }
         if overlaps(&taken, &trimmed) {
             continue;
         }
-        taken.push((result.file.as_str(), trimmed.line, trimmed.end_line));
+        taken.push((result.file.as_str(), extent(&trimmed)));
         remaining = remaining.saturating_sub(cost);
         chosen[idx] = Some(trimmed);
     }
@@ -246,13 +258,27 @@ fn trim_result(result: &SearchResult, lines: &[&str], range: (usize, usize)) -> 
     let base = result.line.saturating_sub(1);
     trimmed.line = base + range.0 + 1;
     trimmed.end_line = base + range.1 + 1;
-    trimmed.content = Some(lines[range.0..=range.1].join("\n"));
+    let original = result.content.as_deref().unwrap();
+    // Slices come from str::lines; retain original CRLF widths.
+    let start = lines[range.0].as_ptr() as usize - original.as_ptr() as usize;
+    let end = lines[range.1].as_ptr() as usize - original.as_ptr() as usize + lines[range.1].len();
+    trimmed.start_byte = result.start_byte.map(|b| b + start);
+    trimmed.content = Some(original[start..end].to_owned());
     trimmed
 }
 
-fn overlaps(taken: &[(&str, usize, usize)], candidate: &SearchResult) -> bool {
-    taken.iter().any(|(file, start, end)| {
-        *file == candidate.file && candidate.line <= *end && *start <= candidate.end_line
+fn extent(hit: &SearchResult) -> std::ops::Range<usize> {
+    if let Some(start) = hit.start_byte {
+        start..start + hit.content.as_deref().unwrap_or_default().len()
+    } else {
+        hit.line..hit.end_line + 1
+    }
+}
+
+fn overlaps(taken: &[(&str, std::ops::Range<usize>)], candidate: &SearchResult) -> bool {
+    let span = extent(candidate);
+    taken.iter().any(|(file, prior)| {
+        *file == candidate.file && span.start < prior.end && prior.start < span.end
     })
 }
 
@@ -271,6 +297,8 @@ mod tests {
             end_line,
             content: Some(content.to_string()),
             score,
+            tier: Default::default(),
+            start_byte: None,
         }
     }
 
@@ -376,6 +404,15 @@ mod tests {
             projection(&out),
             [("a.rs", 5, 5, Some("needle line five"), 1.0)]
         );
+    }
+
+    #[test]
+    fn oversized_line_is_clipped_around_match_at_character_boundaries() {
+        let content = format!("{}needle{}", "界".repeat(200), "🌱".repeat(100));
+        let out = select(&[hit("a", 1, 1, &content, 1.0)], "needle", 6);
+        let excerpt = out[0].content.as_deref().unwrap();
+        assert!(excerpt.contains("needle"));
+        assert_eq!(excerpt.chars().count(), 24);
     }
 
     #[test]
@@ -489,6 +526,8 @@ mod tests {
                 end_line: 44,
                 content: Some("needle\nsecond line\nthird line".into()),
                 score: 0.75,
+                tier: Default::default(),
+                start_byte: None,
             }],
             "needle",
             2000,

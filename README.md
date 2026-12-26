@@ -32,7 +32,7 @@ cargo install --locked --path .  # installs og
 
 The first semantic search may download a model (~33 MB). Use `--no-semantic` to search or build without downloading it. The cache honors `HF_HOME`; `og model status` checks it, and `og model install` downloads the model ahead of time.
 
-**Upgrading an index created before occurrence indexing (schema 5)?** Run `og build` (or `og build --no-semantic`) at the project root to recreate an incompatible index.
+**Upgrading an index created before schema 6?** Run `og build` (or `og build --no-semantic`) at the project root to recreate an incompatible index.
 
 ## Usage
 
@@ -54,6 +54,7 @@ og model install               # Download the embedding model
 
 # Options
 og -n 5 "error handling" .     # Limit to 5 results
+og -- files .                  # Search for a literal command name, e.g. files
 og --json "auth" .             # JSON output
 og --no-content "auth" .       # JSON output without source content
 og --highlight "auth" .        # Highlight query-related tokens in previews
@@ -85,9 +86,11 @@ og explore "index refresh" --also "detect edits" src tests --budget 1500 --json
 og refs open_for_search src --json
 ```
 
-`explore` interleaves ranked results across paths and optional additional queries. It can follow one hop from leading lexical matches to a unique in-scope definition by call or import name, or to the first block of a local inline Markdown link. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. JSON ranges refer to the returned excerpts, not entire definitions.
+`og show file.rs:42` returns nearby lines if line 42 falls between blocks.
 
-`--budget` estimates source tokens at four characters each, excluding metadata. The first matching line can exceed the budget. Use `-n` to limit excerpts and `--no-semantic` to avoid the model. `refs` reports syntax-based observations by exact name with 1-based lines and byte columns. Coverage varies by language; it cannot prove caller identity or absence.
+`explore` prioritizes exact definitions, then lexical and related evidence, then semantic-only hits. Within each tier it interleaves paths and optional additional queries. It can follow one hop from leading lexical matches to a unique in-scope definition by call or import name, or to a local Markdown link target, preferring a matching heading fragment and then query terms. It does not fetch URLs. Name matches are leads, not verified bindings. It favors distinct files and drops overlapping excerpts. JSON ranges refer to the returned excerpts, not entire definitions.
+
+`--budget` estimates source tokens at four characters each, excluding metadata. Oversized first lines are clipped around the match. Use `-n` to limit excerpts and `--no-semantic` to avoid the model. `refs` reports syntax-based observations by exact name with 1-based lines and byte columns. Coverage varies by language; it cannot prove caller identity or absence.
 
 ### Shell completions
 

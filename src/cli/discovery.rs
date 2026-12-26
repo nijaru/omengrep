@@ -161,21 +161,7 @@ impl Run for Show {
         let blocks = Extractor::new()
             .extract(&absolute.to_string_lossy(), &source)
             .context("extracting file")?;
-        let block = resolve(&source, &blocks, &file_ref.block, &absolute)?;
-        let root = absolute.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let file: &str = absolute
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or_default();
-        let hit = ShowHit {
-            root,
-            file: file.to_owned(),
-            block_type: block.block_type.clone(),
-            name: block.name.clone(),
-            line: block.start_line + 1,
-            end_line: block.end_line + 1,
-            content: block.content.clone(),
-        };
+        let hit = resolve(&source, blocks, &file_ref.block, &absolute)?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&hit)?);
         } else {
@@ -209,22 +195,53 @@ pub struct ShowHit {
     pub content: String,
 }
 
-fn resolve<'a>(src: &str, blocks: &'a [Block], block: &BlockRef, path: &Path) -> Result<&'a Block> {
-    match block {
+fn resolve(src: &str, blocks: Vec<Block>, reference: &BlockRef, path: &Path) -> Result<ShowHit> {
+    let root = path.parent().unwrap_or(Path::new(".")).to_owned();
+    let file = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_owned();
+    let block = match reference {
         BlockRef::Name(name) => blocks
-            .iter()
+            .into_iter()
             .find(|b| b.name == *name && !matches!(b.block_type.as_str(), "file" | "text"))
-            .ok_or_else(|| anyhow::anyhow!("no definition named {name:?} in {}", path.display())),
+            .ok_or_else(|| anyhow::anyhow!("no definition named {name:?} in {}", path.display()))?,
         BlockRef::Line(line) => {
             let row = line.get() - 1;
-            if row >= src.lines().count() {
-                anyhow::bail!("out of range: {}:{}", path.display(), line.get());
-            }
-            blocks
-                .iter()
+            let Some(block) = blocks
+                .into_iter()
                 .filter(|b| b.start_line <= row && row <= b.end_line)
                 .min_by_key(|b| b.end_line - b.start_line)
-                .ok_or_else(|| anyhow::anyhow!("no block at {}:{}", path.display(), line.get()))
+            else {
+                let start = row.saturating_sub(3);
+                let lines: Vec<_> = src.lines().skip(start).take(row - start + 4).collect();
+                anyhow::ensure!(
+                    row - start < lines.len(),
+                    "out of range: {}:{}",
+                    path.display(),
+                    line.get()
+                );
+                return Ok(ShowHit {
+                    root,
+                    name: file.clone(),
+                    file,
+                    block_type: "context".into(),
+                    line: start + 1,
+                    end_line: start + lines.len(),
+                    content: lines.join("\n"),
+                });
+            };
+            block
         }
-    }
+    };
+    Ok(ShowHit {
+        root,
+        file,
+        block_type: block.block_type,
+        name: block.name,
+        line: block.start_line + 1,
+        end_line: block.end_line + 1,
+        content: block.content,
+    })
 }

@@ -16,6 +16,96 @@ fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn exact_definitions_win_across_roots_even_under_a_limit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for (dir, source) in [
+        ("a", "fn refresh_inventory_test() {}"),
+        ("b", "fn refresh_inventory() {}"),
+    ] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("lib.rs"), source).unwrap();
+    }
+    for (a, b) in [("a", "b"), ("b", "a")] {
+        let hits = run(
+            root,
+            &[
+                "explore",
+                "refresh_inventory",
+                a,
+                b,
+                "--no-semantic",
+                "-n",
+                "1",
+            ],
+            0,
+        );
+        assert_eq!(hits[0]["name"], "refresh_inventory");
+    }
+}
+
+#[test]
+fn distinct_same_line_blocks_survive_but_repeated_hits_do_not() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("lib.rs"), "fn alpha() {} fn beta() {}\n").unwrap();
+    let hits = run(
+        root,
+        &[
+            "explore",
+            "alpha",
+            "--also",
+            "beta",
+            "--also",
+            "alpha",
+            "--no-semantic",
+        ],
+        0,
+    );
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["name"], "alpha");
+    assert_eq!(hits[1]["name"], "beta");
+}
+
+#[test]
+fn markdown_fragment_selects_the_target_section() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("index.md"),
+        "# Onboarding\n[Details](target.md#data-recovery)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("target.md"),
+        "# Introduction\nIgnore me.\n# Data Recovery\nRestore the backup.\n",
+    )
+    .unwrap();
+    let hits = run(root, &["explore", "onboarding", "--no-semantic"], 0);
+    assert_eq!(hits[1]["line"], 3);
+    assert_eq!(hits[1]["name"], "Data Recovery");
+}
+
+#[test]
+fn show_context_between_blocks_and_literal_command_search() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("lib.rs"), "fn files() {}\n\nfn beta() {}\n").unwrap();
+    let hit = run(root, &["show", "lib.rs:2"], 0);
+    assert_eq!(hit["line"], 1);
+    assert_eq!(hit["end_line"], 3);
+    assert_eq!(hit["type"], "context");
+    Command::cargo_bin("og")
+        .unwrap()
+        .current_dir(root)
+        .args(["--no-semantic", "--", "files", "."])
+        .env("OG_AUTO_BUILD", "1")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("fn files"));
+}
+
+#[test]
 fn explore_interleaves_roots_and_variants_with_precise_locations() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

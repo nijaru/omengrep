@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::index::Index;
 use crate::scope::Scope;
 use crate::search::Filters;
-use crate::types::{BlockRef, SearchResult};
+use crate::types::{BlockRef, MatchTier, SearchResult};
 
 /// RRF constant (standard 60 from TREC).
 const RRF_K: f32 = 60.0;
@@ -95,7 +95,7 @@ pub(crate) fn search_with_signal(
     }
     let definitions = exact_definitions(conn, query.trim(), k, &eligible)?;
     if definitions.len() == k {
-        return Ok((hydrate(conn, definitions)?, true));
+        return Ok((hydrate(conn, definitions, |_| MatchTier::Exact)?, true));
     }
     let split = crate::tokenize::split_identifiers(query);
     let expanded = crate::synonyms::expand_query(&split);
@@ -119,12 +119,22 @@ pub(crate) fn search_with_signal(
         fused.retain(|(id, _)| !exact_ids.contains(id));
     }
 
-    let mut discovered = hydrate(conn, fused)?;
+    let lexical_ids: HashSet<_> = channels[..2]
+        .iter()
+        .flat_map(|(_, hits)| hits.iter().map(|&(id, _)| id))
+        .collect();
+    let mut discovered = hydrate(conn, fused, |id| {
+        if lexical_ids.contains(&id) {
+            MatchTier::Lexical
+        } else {
+            MatchTier::Semantic
+        }
+    })?;
     crate::boost::boost_results(&mut discovered, query);
     if definitions.is_empty() {
         return Ok((discovered, lexical_matched));
     }
-    let mut results = hydrate(conn, definitions)?;
+    let mut results = hydrate(conn, definitions, |_| MatchTier::Exact)?;
     results.extend(discovered.into_iter().take(k - results.len()));
     Ok((results, lexical_matched))
 }
@@ -178,7 +188,7 @@ pub(crate) fn similar_filtered(
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
     let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
-    let mut results = hydrate(conn, fused)?;
+    let mut results = hydrate(conn, fused, |_| MatchTier::Semantic)?;
     crate::boost::boost_results(&mut results, &ref_name);
     Ok(results)
 }
@@ -252,17 +262,19 @@ impl Candidates {
 fn linked_excerpt(
     conn: &Connection,
     hit: &SearchResult,
+    terms: &[String],
     eligible: &Candidates,
 ) -> Result<Option<SearchResult>> {
     use std::path::Component;
     use std::sync::LazyLock;
-    static INLINE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\[[^\]\n]+\]\(([^\s()#]+)(?:#[^\s()]*)?\)").unwrap());
+    static INLINE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\[[^\]\n]+\]\(([^\s()#]*)(?:#([^\s()]*))?\)").unwrap()
+    });
     let Some(content) = &hit.content else {
         return Ok(None);
     };
     let mut stmt =
-        conn.prepare_cached("SELECT id FROM blocks WHERE file=?1 ORDER BY start_line,id LIMIT 1")?;
+        conn.prepare_cached("SELECT id, name, content, start_byte FROM blocks WHERE file=?1 ORDER BY start_byte LIMIT 256")?;
     'link: for capture in INLINE.captures_iter(content).take(8) {
         let target = &capture[1];
         if target.contains(':') {
@@ -272,6 +284,9 @@ fn linked_excerpt(
             .parent()
             .unwrap_or(Path::new(""))
             .to_owned();
+        if target.is_empty() {
+            file = Path::new(&hit.file).to_owned();
+        }
         for component in Path::new(target).components() {
             match component {
                 Component::Normal(part) => file.push(part),
@@ -281,11 +296,43 @@ fn linked_excerpt(
             }
         }
         let Some(file) = file.to_str() else { continue };
-        if file != hit.file
-            && let Some(id) = stmt.query_row([file], |r| r.get(0)).optional()?
-            && eligible.contains(id)
-        {
-            return Ok(hydrate(conn, vec![(id, hit.score * 0.8)])?.pop());
+        let fragment = capture
+            .get(2)
+            .map(|m| m.as_str().to_lowercase())
+            .filter(|s| !s.is_empty());
+        if file == hit.file && fragment.is_none() {
+            continue;
+        }
+        let mut rows = stmt.query([file])?;
+        let mut best = None;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            if !eligible.contains(id)
+                || (file == hit.file && hit.start_byte == Some(row.get::<_, i64>(3)? as usize))
+            {
+                continue;
+            }
+            let name: String = row.get(1)?;
+            let anchor = fragment.as_ref().is_some_and(|f| {
+                let slug: String = name
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+                    .collect();
+                slug.replace(' ', "-") == *f
+            });
+            let content: String = row.get(2)?;
+            let relevance = crate::tokenize::extract_terms(&content)
+                .iter()
+                .filter(|t| terms.contains(t))
+                .count();
+            let key = (anchor, relevance);
+            if best.is_none_or(|(prev, _)| key > prev) {
+                best = Some((key, id));
+            }
+        }
+        if let Some((_, id)) = best {
+            return Ok(hydrate(conn, vec![(id, hit.score * 0.8)], |_| MatchTier::Lexical)?.pop());
         }
     }
     Ok(None)
@@ -305,16 +352,30 @@ pub(crate) fn expand(
     let terms = crate::tokenize::extract_terms(query);
     let mut seen = HashSet::new();
     let mut related = Vec::new();
-    let mut stmt=conn.prepare_cached("SELECT name FROM relations WHERE file=?1 AND kind IN ('call','import') AND start_line BETWEEN ?2 AND ?3 ORDER BY start_byte LIMIT 64")?;
-    for hit in hits.iter().take(4) {
+    let mut stmt = conn.prepare_cached(
+        "SELECT name FROM relations WHERE file=?1 AND kind IN ('call','import')
+         AND start_byte >= ?2 AND start_byte < ?3 ORDER BY start_byte LIMIT 64",
+    )?;
+    for hit in hits
+        .iter()
+        .filter(|h| h.tier != MatchTier::Semantic)
+        .take(4)
+    {
         if matches!(hit.block_type.as_str(), "section" | "text") {
-            if let Some(linked) = linked_excerpt(conn, hit, &eligible)? {
+            if let Some(linked) = linked_excerpt(conn, hit, &terms, &eligible)? {
                 related.push(linked);
             }
             continue;
         }
+        let Some(start) = hit.start_byte else {
+            continue;
+        };
         let names = stmt.query_map(
-            rusqlite::params![hit.file, hit.line as i64 - 1, hit.end_line as i64 - 1],
+            rusqlite::params![
+                hit.file,
+                start as i64,
+                (start + hit.content.as_deref().unwrap_or_default().len()) as i64
+            ],
             |row| row.get::<_, String>(0),
         )?;
         for name in names {
@@ -324,7 +385,8 @@ pub(crate) fn expand(
             }
             let defs = exact_definitions(conn, &name, 2, &eligible)?;
             if let [(id, _)] = defs.as_slice() {
-                let mut candidates = hydrate(conn, vec![(*id, hit.score * 0.8)])?;
+                let mut candidates =
+                    hydrate(conn, vec![(*id, hit.score * 0.8)], |_| MatchTier::Lexical)?;
                 if let Some(def) = candidates.pop() {
                     let matches = |s: &str| {
                         crate::tokenize::extract_terms(s)
@@ -349,14 +411,16 @@ pub(crate) fn expand(
         let at = (2 + i * 2).min(hits.len());
         if let Some(pos) = hits
             .iter()
-            .position(|h| h.file == def.file && h.line == def.line && h.name == def.name)
+            .position(|h| h.file == def.file && h.start_byte == def.start_byte)
         {
-            if pos <= at {
+            if hits[pos].tier == MatchTier::Exact
+                || (pos <= at && hits[pos].tier != MatchTier::Semantic)
+            {
                 continue;
             }
             hits.remove(pos);
         }
-        hits.insert(at, def);
+        hits.insert(at.min(hits.len()), def);
     }
     Ok(())
 }
@@ -493,13 +557,17 @@ fn fts_search(
 // --- hydration ---
 
 /// Materialize ranked block ids as SearchResults with fused scores.
-fn hydrate(conn: &rusqlite::Connection, ranked: Vec<(i64, f32)>) -> Result<Vec<SearchResult>> {
+fn hydrate(
+    conn: &rusqlite::Connection,
+    ranked: Vec<(i64, f32)>,
+    tier: impl Fn(i64) -> MatchTier,
+) -> Result<Vec<SearchResult>> {
     if ranked.is_empty() {
         return Ok(Vec::new());
     }
     let mut results = Vec::with_capacity(ranked.len());
     let mut stmt = conn.prepare(
-        "SELECT file, block_type, name, start_line, end_line, content
+        "SELECT file, block_type, name, start_line, end_line, content, start_byte
                                  FROM blocks WHERE id = ?1",
     )?;
     for (block_id, fused) in ranked {
@@ -512,6 +580,8 @@ fn hydrate(conn: &rusqlite::Connection, ranked: Vec<(i64, f32)>) -> Result<Vec<S
                 end_line: row.get::<_, i64>(4)? as usize + 1,
                 content: Some(row.get(5)?),
                 score: fused,
+                tier: tier(block_id),
+                start_byte: Some(row.get::<_, i64>(6)? as usize),
             })
         });
         results.push(row?);
@@ -576,7 +646,7 @@ mod tests {
             let path = path.to_str().unwrap();
             conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
             conn.execute(
-                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, ?5, '', 1)",
+                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, 0, ?5, '', 1)",
                 rusqlite::params![i as i64 + 1, i.to_string(), path, name, content],
             )?;
         }

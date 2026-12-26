@@ -114,9 +114,9 @@ mod tests {
         crate::catalog::init_schema(&conn)?;
         conn.execute_batch(
             &"INSERT INTO files VALUES ('src/a.rs', 0, 0, 0, ''), ('other/a.rs', 0, 0, 0, '');
-             INSERT INTO blocks VALUES (1, 'a', 'src/a.rs', 'function', '', 0, 0, '', '', 1);
+             INSERT INTO blocks VALUES (1, 'a', 'src/a.rs', 'function', '', 0, 0, 0, '', '', 1);
              WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<100)
-             INSERT INTO blocks SELECT i, i, 'other/a.rs', 'function', '', 0, 0, '', '', 1 FROM ids;"
+             INSERT INTO blocks SELECT i, i, 'other/a.rs', 'function', '', 0, 0, 0, '', '', 1 FROM ids;"
                 .replace('/', std::path::MAIN_SEPARATOR_STR),
         )?;
         let scope = Scope::Directory("src");

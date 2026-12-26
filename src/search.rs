@@ -112,7 +112,7 @@ pub fn explore(
             }
         }
     }
-    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.sort_by_key(|(rank, hit)| (hit.tier, *rank));
     let hits: Vec<_> = ranked.into_iter().map(|(_, hit)| hit).collect();
     Ok(
         crate::evidence::select_limited(&hits, &queries.join(" "), budget, limit)
