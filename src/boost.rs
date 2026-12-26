@@ -16,7 +16,11 @@ use crate::types::SearchResult;
 ///
 /// Prefer working implementations over supporting test and fixture
 /// material unless the query asks for it. Never exclude a candidate.
-pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonyms::QueryTerms<'_>) {
+pub(crate) fn boost_results(
+    results: &mut [SearchResult],
+    terms: &crate::synonyms::QueryTerms<'_>,
+    semantic: &HashMap<i64, f32>,
+) {
     let query = terms.original;
     if results.is_empty() || query.is_empty() {
         return;
@@ -171,12 +175,17 @@ pub(crate) fn boost_results(results: &mut [SearchResult], terms: &crate::synonym
         {
             boost *= 1.25;
         }
-        boost = boost.min(4.0);
-        if !wants_support {
-            boost *= support_weight(&r.file);
+        // File preferences apply to both signals; lexical evidence must
+        // not multiply semantic similarity (or vice versa).
+        let support = if wants_support {
+            1.0
+        } else {
+            support_weight(&r.file)
+        };
+        r.score *= (boost.min(4.0) * support) as f32;
+        if let Some(score) = semantic.get(&r.block_id) {
+            r.score += score * support as f32;
         }
-
-        r.score *= boost as f32;
     }
 
     results.sort_by(|a, b| {

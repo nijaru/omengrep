@@ -47,9 +47,7 @@ pub fn run(query: &str, path: Option<&Path>, params: &SearchParams<'_>) -> Resul
         return no_match(params.format, params.quiet, "No results found");
     }
 
-    // Distinguish 'ranked matches' from 'semantic-only candidates': when
-    // the lexical channels found nothing, these hits are vector-noise-range
-    // guesses — say so (stderr; JSON stays machine-clean).
+    // Nearest neighbors need not contain the literal query. Keep the note off stdout.
     if !lexical_matched && !params.quiet {
         eprintln!("Note: no keyword matches; showing nearest semantic candidates only");
     }

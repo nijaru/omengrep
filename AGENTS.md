@@ -20,7 +20,7 @@ cargo test                            # Run tests
 
 ```
 Build: Scan -> Extract -> Catalog (SQLite FTS5); optional embedding -> Vectors (mmap fp16)
-Search: BM25 + trigram + optional exact vector scan -> RRF fuse -> Code-aware boost -> Results
+Search: BM25 + trigram + optional exact vector scan -> Shortlist -> Lexical boosts + semantic score -> Results
 
 Index generations (.og/):
 - Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically.
@@ -37,7 +37,7 @@ Index generations (.og/):
 | Embeddings | Native static Model2Vec (`minishlab/potion-code-16M-v2`, 256-d) |
 | Vector store | mmap fp16 sidecar + rayon exact scan (no ANN)       |
 | Lexical    | SQLite FTS5 (unicode61 identifier-split terms + trigram names) |
-| Fusion     | RRF (k=60) + code-aware boosts (name match, type, path) |
+| Fusion     | RRF (k=60); multiword queries add cosine scores separately |
 
 ## Project Structure
 

@@ -1,11 +1,11 @@
-//! Retrieval: BM25 (FTS5 terms) + trigram + vector exact-scan channels,
-//! fused with RRF, then code-aware boosts within the shortlist.
+//! Retrieval: BM25 (FTS5 terms) + trigram + vector exact-scan channels.
+//! Lexical ranks and semantic similarity contribute independently.
 //!
 //! Channel details:
 //! - bm25: `block_fts` OR-matches identifier-split terms so a partial
 //!   term match still contributes a keyword signal.
 //! - trigram: `block_trigram` MATCH for substring identifier hits.
-//! - vector: exact cosine scan joined by rank. Semantic queries require a
+//! - vector: exact cosine scan. Semantic queries require a
 //!   complete vector store in the pinned model's space.
 
 use std::collections::{HashMap, HashSet};
@@ -27,22 +27,44 @@ const RRF_K: f32 = 60.0;
 /// Channel rankings: (block_id, raw score) in rank order.
 type Channel = Vec<(i64, f32)>;
 
-/// Fuse channel rankings with Reciprocal Rank Fusion.
-///
-/// RRF is rank-based: raw scores only order within a channel; weights
-/// scale channel influence. Returns top-k (block_id, fused_score).
-fn rrf_fuse(channels: &[(f32, Channel)], k: usize) -> Vec<(i64, f32)> {
-    let mut fused: HashMap<i64, f32> = HashMap::new();
+/// Fuse ranked channels with RRF. For natural-language search, keep
+/// cosine scores separate so lexical boosts don't amplify them. Select
+/// candidates by the sum, but return both components for reranking.
+fn shortlist(
+    channels: &[(f32, Channel)],
+    cosines: &[(i64, f32)],
+    k: usize,
+) -> (Channel, HashMap<i64, f32>) {
+    let mut scores = HashMap::<i64, (f32, f32)>::new();
     for (weight, ranking) in channels {
-        for (rank_idx, (block_id, _)) in ranking.iter().enumerate() {
-            let rank = rank_idx as f32 + 1.0;
-            *fused.entry(*block_id).or_insert(0.0) += weight / (RRF_K + rank);
+        for (i, &(id, _)) in ranking.iter().enumerate() {
+            scores.entry(id).or_default().0 += weight / (RRF_K + i as f32 + 1.0);
         }
     }
-    let mut out: Vec<(i64, f32)> = fused.into_iter().collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    out.truncate(k);
-    out
+    if let Some(&(_, best)) = cosines.first() {
+        // Vector scans are descending and have a positive similarity floor.
+        // Give the best match the same weight as a first-place BM25
+        // result with full term coverage (2x). Preserve cosine ratios.
+        let scale = 2.0 / ((RRF_K + 1.0) * best);
+        for &(id, cosine) in cosines {
+            scores.entry(id).or_default().1 = cosine * scale;
+        }
+    }
+    let mut ranked: Vec<_> = scores.into_iter().collect();
+    let total = |(_, (rank, cosine)): &(i64, (f32, f32))| rank + cosine;
+    ranked.sort_unstable_by(|a, b| total(b).total_cmp(&total(a)).then(a.0.cmp(&b.0)));
+    ranked.truncate(k);
+    let mut semantic = HashMap::new();
+    let hits = ranked
+        .into_iter()
+        .map(|(id, (score, cosine))| {
+            if cosine > 0.0 {
+                semantic.insert(id, cosine);
+            }
+            (id, score)
+        })
+        .collect();
+    (hits, semantic)
 }
 
 /// How many candidates each channel fetches before fusion (fusion needs
@@ -75,8 +97,8 @@ pub fn search(
 }
 
 /// Search result plus the channel-participation signal: when the lexical
-/// channels (BM25 + trigram) come up empty, hits are semantic-only noise
-/// candidates rather than keyword matches. The CLI surfaces this so a
+/// channels come up empty, the hits are semantic neighbors rather
+/// than keyword matches. The CLI surfaces this so a
 /// missed identifier looks different from a ranked hit.
 pub(crate) fn search_with_signal(
     index: &Index,
@@ -103,7 +125,7 @@ pub(crate) fn search_with_signal(
     terms.expand_forms(conn)?;
     // A compound symbol can match every concept but fall outside the
     // first page of RRF results when it uses different vocabulary.
-    let shortlist = k.max(if terms.is_task() { 64 } else { 32 });
+    let depth = k.max(if terms.is_task() { 64 } else { 32 });
     let bm25_hits = bm25_search(conn, &terms.text, pool, &eligible)?;
     let trigram_hits = trigram_search(conn, query, pool, &eligible)?;
     let vector_hits = if with_semantic {
@@ -140,15 +162,20 @@ pub(crate) fn search_with_signal(
         .flat_map(|(_, hits)| hits.iter().map(|&(id, _)| id))
         .collect();
     let lexical_matched = !definitions.is_empty() || !lexical_ids.is_empty();
-    channels.push((1.0, vector_hits));
-    let mut fused = rrf_fuse(&channels, shortlist);
+    let cosines = if terms.is_task() {
+        vector_hits
+    } else {
+        channels.push((1.0, vector_hits));
+        Vec::new()
+    };
+    let (mut fused, semantic) = shortlist(&channels, &cosines, depth);
     if !definitions.is_empty() {
         let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
         fused.retain(|(id, _)| !exact_ids.contains(id));
     }
 
     let mut discovered = hydrate(conn, fused)?;
-    crate::boost::boost_results(&mut discovered, &terms);
+    crate::boost::boost_results(&mut discovered, &terms, &semantic);
     let remaining = k - definitions.len();
     discovered.truncate(remaining);
     comments::pair_documentation(conn, &mut discovered, remaining, &eligible, &lexical_ids)?;
@@ -205,9 +232,13 @@ pub(crate) fn similar_filtered(
     let ref_terms = crate::tokenize::similarity_terms(&ref_content);
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
-    let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
+    let (fused, semantic) = shortlist(&[(1.0, vector_hits), (0.5, bm25_hits)], &[], k);
     let mut results = hydrate(conn, fused)?;
-    crate::boost::boost_results(&mut results, &crate::synonyms::QueryTerms::new(&ref_name));
+    crate::boost::boost_results(
+        &mut results,
+        &crate::synonyms::QueryTerms::new(&ref_name),
+        &semantic,
+    );
     Ok(results)
 }
 
@@ -545,10 +576,55 @@ mod tests {
     }
 
     #[test]
+    fn partial_word_overlap_does_not_override_the_best_semantic_match() {
+        let (ranked, semantic) = shortlist(&[(1.0, vec![(1, 1.0)])], &[(2, 0.6), (3, 0.3)], 3);
+        let mut hits: Vec<_> = ranked
+            .into_iter()
+            .map(|(id, score)| {
+                let (kind, content) = match id {
+                    1 => ("class", "orders = relationship(back_populates='user')"),
+                    2 => ("text", "Unused merchandise qualifies for a full refund."),
+                    _ => ("function", "fn unrelated() {}"),
+                };
+                SearchResult {
+                    block_id: id,
+                    file: "example".into(),
+                    block_type: kind.into(),
+                    name: "example".into(),
+                    line: 1,
+                    end_line: 1,
+                    content: Some(content.into()),
+                    score,
+                }
+            })
+            .collect();
+        crate::boost::boost_results(
+            &mut hits,
+            &crate::synonyms::QueryTerms::new("money back guarantee"),
+            &semantic,
+        );
+        assert_eq!(
+            hits.iter().map(|r| r.block_id).collect::<Vec<_>>(),
+            [2, 1, 3]
+        );
+        assert_eq!(hits[0].score, 2.0 * hits[2].score);
+    }
+
+    #[test]
+    fn shortlist_combines_signals_before_limiting() {
+        let keyword = vec![(1, 0.9), (2, 0.8)];
+        let (hits, semantic) = shortlist(&[(1.0, keyword)], &[(3, 0.8), (2, 0.7)], 1);
+        assert_eq!(hits[0].0, 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, 1.0 / (RRF_K + 2.0));
+        assert!(semantic[&2] > 0.0);
+    }
+
+    #[test]
     fn rrf_basic_ordering() {
         let bm25: Channel = vec![(1, 1.0), (2, 0.9), (3, 0.8)];
         let vec_: Channel = vec![(2, 0.99), (4, 0.5), (1, 0.4)];
-        let fused = rrf_fuse(&[(1.0, bm25), (1.0, vec_)], 10);
+        let (fused, _) = shortlist(&[(1.0, bm25), (1.0, vec_)], &[], 10);
         // Block 2 appears high in both channels -> tops RRF.
         assert_eq!(fused[0].0, 2);
         // All four blocks represented.
@@ -560,20 +636,20 @@ mod tests {
         let a: Channel = vec![(1, 1.0)];
         let b: Channel = vec![(2, 1.0)];
         // Weight 2 channel dominates for rank-1 blocks.
-        let fused = rrf_fuse(&[(1.0, a), (2.0, b)], 10);
+        let (fused, _) = shortlist(&[(1.0, a), (2.0, b)], &[], 10);
         assert_eq!(fused[0].0, 2);
     }
 
     #[test]
     fn rrf_truncates_to_k() {
         let a: Channel = (1..=100).map(|i| (i, 1.0)).collect();
-        let fused = rrf_fuse(&[(1.0, a)], 5);
+        let (fused, _) = shortlist(&[(1.0, a)], &[], 5);
         assert_eq!(fused.len(), 5);
     }
 
     #[test]
     fn rrf_empty_channels() {
-        let fused = rrf_fuse(&[], 10);
+        let (fused, _) = shortlist(&[], &[], 10);
         assert!(fused.is_empty());
     }
 }

@@ -104,7 +104,7 @@ Tree-sitter finds functions, classes, and other definitions. Passages cover text
 2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero. For multiword queries, `og` also looks for English word forms in the index (for example, `execute` and `executable`). This works with `--no-semantic` and requires no index rebuild.
 3. **Trigram** — substring identifier matching (FTS5 trigram index over block names).
 
-A bare query that matches a function, method, or class name exactly (including case) returns that definition ahead of partial matches. For other results, reciprocal rank fusion combines the three channels and code-aware boosts reorder them. Everything runs locally on CPU; no server, no daemon.
+A bare query that matches a function, method, or class name exactly (including case) returns that definition ahead of partial matches. For multiword searches, `og` combines keyword rankings with reciprocal rank fusion and adds semantic similarity separately. This lets a passage with different wording compete with a partial keyword match. Identifier and similarity searches combine channel ranks directly. Everything runs locally on CPU; no server, no daemon.
 
 ## Index format (`.og/`)
 
