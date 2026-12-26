@@ -16,6 +16,93 @@ fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn adjacent_comment_keeps_both_citations_and_respects_filters() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("src.rs"),
+        "/// Quasar buffering.\r\nfn drain() {}\r\n",
+    )
+    .unwrap();
+    let hits = run(root, &["quasar", "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[1]["name"], "drain");
+    assert_eq!(hits[1]["line"], 2);
+    assert_eq!(hits[1]["content"], "fn drain() {}");
+    for flags in [["--regex", "Quasar"], ["-n", "1"]] {
+        let filtered = run(root, &["quasar", "--no-semantic", flags[0], flags[1]], 0);
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["line"], 1);
+    }
+    for comment in [
+        "/// Quasar.\n",
+        "//! Quasar.",
+        "const X: &str = \"Quasar\";",
+    ] {
+        fs::write(root.join("src.rs"), format!("{comment}\nfn drain() {{}}\n")).unwrap();
+        assert_eq!(
+            run(root, &["quasar", "--no-semantic"], 0)
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{comment}"
+        );
+    }
+}
+
+#[test]
+fn explore_checks_documented_local_calls_after_setup() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let setup = (0..24).map(|i| format!("init_{i}();")).collect::<String>();
+    let source = format!(
+        "fn quasar_combine() {{ {setup} merge(); fuse(); }}\n\
+         fn merge() {{}}\n\
+         const N: usize = 1;\n\
+         /// Quasar.\n\
+         fn fuse() {{}}\n"
+    );
+    fs::write(root.join("main.rs"), source).unwrap();
+    fs::write(root.join("other.rs"), "fn fuse() {}").unwrap();
+    for i in 0..10 {
+        fs::write(
+            root.join(format!("d{i}.rs")),
+            format!("fn quasar_combine_{i}() {{}}"),
+        )
+        .unwrap();
+    }
+    let plain = run(root, &["quasar combine", "--no-semantic", "-n", "5"], 0);
+    assert!(
+        !plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "fuse")
+    );
+    let hits = run(
+        root,
+        &["explore", "quasar combine", "--no-semantic", "-n", "5"],
+        0,
+    );
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == "main.rs" && h["name"] == "fuse"),
+        "{hits}"
+    );
+    assert!(
+        !hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["file"] == "other.rs")
+    );
+}
+
+#[test]
 fn task_vocabulary_finds_compound_symbols_without_a_model() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -19,6 +19,9 @@ use crate::scope::Scope;
 use crate::search::Filters;
 use crate::types::{BlockRef, MatchTier, SearchResult};
 
+mod related;
+pub(crate) use related::expand;
+
 /// RRF constant (standard 60 from TREC).
 const RRF_K: f32 = 60.0;
 
@@ -132,7 +135,9 @@ pub(crate) fn search_with_signal(
         }
     })?;
     crate::boost::boost_results(&mut discovered, &terms);
-    discovered.truncate(k - definitions.len());
+    let remaining = k - definitions.len();
+    discovered.truncate(remaining);
+    related::pair_documentation(conn, &mut discovered, remaining, &eligible)?;
     let mut results = hydrate(conn, definitions, |_| MatchTier::Exact)?;
     results.extend(discovered);
     Ok((results, lexical_matched))
@@ -256,178 +261,6 @@ impl Candidates {
 /// A bare identifier may name a definition exactly. Look it up separately
 /// so no fuzzy shortlist can displace it. FTS narrows the rows; the name
 /// comparison is case-sensitive and excludes titles, filenames and mentions.
-/// Consider only local inline links already present in the scoped snapshot.
-/// Never open a path or URL from document content.
-fn linked_excerpt(
-    conn: &Connection,
-    hit: &SearchResult,
-    terms: &[String],
-    eligible: &Candidates,
-) -> Result<Option<SearchResult>> {
-    use std::path::Component;
-    use std::sync::LazyLock;
-    static INLINE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[[^\]\n]+\]\(([^\s()#]*)(?:#([^\s()]*))?\)").unwrap()
-    });
-    let Some(content) = &hit.content else {
-        return Ok(None);
-    };
-    let mut stmt =
-        conn.prepare_cached("SELECT id, name, content, start_byte FROM blocks WHERE file=?1 ORDER BY start_byte LIMIT 256")?;
-    'link: for capture in INLINE.captures_iter(content).take(8) {
-        let target = &capture[1];
-        if target.contains(':') {
-            continue;
-        }
-        let mut file = Path::new(&hit.file)
-            .parent()
-            .unwrap_or(Path::new(""))
-            .to_owned();
-        if target.is_empty() {
-            file = Path::new(&hit.file).to_owned();
-        }
-        for component in Path::new(target).components() {
-            match component {
-                Component::Normal(part) => file.push(part),
-                Component::CurDir => {}
-                Component::ParentDir if file.pop() => {}
-                _ => continue 'link,
-            }
-        }
-        let Some(file) = file.to_str() else { continue };
-        let fragment = capture
-            .get(2)
-            .map(|m| m.as_str().to_lowercase())
-            .filter(|s| !s.is_empty());
-        if file == hit.file && fragment.is_none() {
-            continue;
-        }
-        let mut rows = stmt.query([file])?;
-        let mut best = None;
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            if !eligible.contains(id)
-                || (file == hit.file && hit.start_byte == Some(row.get::<_, i64>(3)? as usize))
-            {
-                continue;
-            }
-            let name: String = row.get(1)?;
-            let anchor = fragment.as_ref().is_some_and(|f| {
-                let slug: String = name
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
-                    .collect();
-                slug.replace(' ', "-") == *f
-            });
-            let content: String = row.get(2)?;
-            let relevance = crate::tokenize::extract_terms(&content)
-                .iter()
-                .filter(|t| terms.contains(t))
-                .count();
-            let key = (anchor, relevance);
-            if best.is_none_or(|(prev, _)| key > prev) {
-                best = Some((key, id));
-            }
-        }
-        if let Some((_, id)) = best {
-            return Ok(hydrate(conn, vec![(id, hit.score * 0.8)], |_| MatchTier::Lexical)?.pop());
-        }
-    }
-    Ok(None)
-}
-
-/// Follow one hop from independent seeds. Never imply a resolved binding:
-/// ambiguous names and calls unrelated to the query stay out of the expansion.
-pub(crate) fn expand(
-    index: &Index,
-    query: &str,
-    hits: &mut Vec<SearchResult>,
-    filters: &Filters,
-    scope: &Scope<'_>,
-) -> Result<()> {
-    let conn = index.catalog();
-    let eligible = Candidates::new(conn, filters, scope, None)?;
-    let terms = crate::tokenize::extract_terms(query);
-    let mut seen = HashSet::new();
-    let mut related = Vec::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT name FROM relations WHERE file=?1 AND kind IN ('call','import')
-         AND start_byte >= ?2 AND start_byte < ?3 ORDER BY start_byte LIMIT 64",
-    )?;
-    for hit in hits
-        .iter()
-        .filter(|h| h.tier != MatchTier::Semantic)
-        .take(4)
-    {
-        if matches!(hit.block_type.as_str(), "section" | "text") {
-            if let Some(linked) = linked_excerpt(conn, hit, &terms, &eligible)? {
-                related.push(linked);
-            }
-            continue;
-        }
-        let Some(start) = hit.start_byte else {
-            continue;
-        };
-        let names = stmt.query_map(
-            rusqlite::params![
-                hit.file,
-                start as i64,
-                (start + hit.content.as_deref().unwrap_or_default().len()) as i64
-            ],
-            |row| row.get::<_, String>(0),
-        )?;
-        // Check query-named calls first, even when the function starts
-        // with several unrelated setup calls. Keep the lookup bound.
-        let mut names = names.collect::<rusqlite::Result<Vec<_>>>()?;
-        let overlap = |name: &str| {
-            crate::tokenize::extract_terms(name)
-                .iter()
-                .filter(|term| terms.contains(term))
-                .count()
-        };
-        names.sort_by_cached_key(|name| {
-            std::cmp::Reverse((terms.contains(&name.to_lowercase()), overlap(name)))
-        });
-        for name in names {
-            if seen.len() >= 16 {
-                break;
-            }
-            if name.len() < 3 || !seen.insert(name.clone()) {
-                continue;
-            }
-            let defs = exact_definitions(conn, &name, 2, &eligible)?;
-            if let [(id, _)] = defs.as_slice() {
-                let mut candidates =
-                    hydrate(conn, vec![(*id, hit.score * 0.8)], |_| MatchTier::Lexical)?;
-                if let Some(def) = candidates.pop()
-                    && (overlap(&name) > 0
-                        || def.content.as_deref().is_some_and(|s| overlap(s) > 0))
-                {
-                    related.push(def);
-                    break;
-                }
-            }
-        }
-    }
-    for (i, def) in related.into_iter().enumerate() {
-        let at = (2 + i * 2).min(hits.len());
-        if let Some(pos) = hits
-            .iter()
-            .position(|h| h.file == def.file && h.start_byte == def.start_byte)
-        {
-            if hits[pos].tier == MatchTier::Exact
-                || (pos <= at && hits[pos].tier != MatchTier::Semantic)
-            {
-                continue;
-            }
-            hits.remove(pos);
-        }
-        hits.insert(at.min(hits.len()), def);
-    }
-    Ok(())
-}
-
 fn exact_definitions(
     conn: &Connection,
     name: &str,

@@ -330,6 +330,16 @@ impl<'a> QueryTerms<'a> {
         self.groups.len() >= 2
     }
 
+    /// Independent query terms represented in a call name, including
+    /// vocabulary such as "combine" for "fuse".
+    pub fn name_overlap(&self, name: &str) -> usize {
+        let parts = crate::tokenize::extract_terms(name);
+        parts
+            .iter()
+            .filter(|p| self.groups.iter().any(|forms| forms.contains(p)))
+            .count()
+    }
+
     /// Every component must match, with evidence from at least two
     /// different query words. One broad synonym list isn't enough.
     pub fn covers_name(&self, name: &str) -> bool {
