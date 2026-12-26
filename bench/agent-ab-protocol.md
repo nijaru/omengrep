@@ -8,7 +8,7 @@ does og reduce the work an agent does to answer code questions?
 
 - **Corpus**: `bench/fixtures/qrels-corpus/` (frozen, committed).
 - **Conditions** (same tasks, same agent, same model):
-  - A: agent with `og context`/`og search --json` available.
+  - A: agent with `og "query" [path] --json` available.
   - B: agent with ripgrep only (lexical baseline).
 - **Tasks** (6–10, each with a checkable answer): e.g. "Where is the
   token budget enforced and what guarantees non-empty output?", "What

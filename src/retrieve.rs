@@ -17,10 +17,9 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::index::Index;
 use crate::scope::Scope;
 use crate::search::Filters;
-use crate::types::{BlockRef, MatchTier, SearchResult};
+use crate::types::{BlockRef, SearchResult};
 
-mod related;
-pub(crate) use related::expand;
+mod comments;
 
 /// RRF constant (standard 60 from TREC).
 const RRF_K: f32 = 60.0;
@@ -98,7 +97,7 @@ pub(crate) fn search_with_signal(
     }
     let definitions = exact_definitions(conn, query.trim(), k, &eligible)?;
     if definitions.len() == k {
-        return Ok((hydrate(conn, definitions, |_| MatchTier::Exact)?, true));
+        return Ok((hydrate(conn, definitions)?, true));
     }
     let mut terms = crate::synonyms::QueryTerms::new(query);
     terms.expand_forms(conn)?;
@@ -148,18 +147,12 @@ pub(crate) fn search_with_signal(
         fused.retain(|(id, _)| !exact_ids.contains(id));
     }
 
-    let mut discovered = hydrate(conn, fused, |id| {
-        if lexical_ids.contains(&id) {
-            MatchTier::Lexical
-        } else {
-            MatchTier::Semantic
-        }
-    })?;
+    let mut discovered = hydrate(conn, fused)?;
     crate::boost::boost_results(&mut discovered, &terms);
     let remaining = k - definitions.len();
     discovered.truncate(remaining);
-    related::pair_documentation(conn, &mut discovered, remaining, &eligible)?;
-    let mut results = hydrate(conn, definitions, |_| MatchTier::Exact)?;
+    comments::pair_documentation(conn, &mut discovered, remaining, &eligible, &lexical_ids)?;
+    let mut results = hydrate(conn, definitions)?;
     results.extend(discovered);
     Ok((results, lexical_matched))
 }
@@ -213,7 +206,7 @@ pub(crate) fn similar_filtered(
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
     let fused = rrf_fuse(&[(1.0, vector_hits), (0.5, bm25_hits)], k);
-    let mut results = hydrate(conn, fused, |_| MatchTier::Semantic)?;
+    let mut results = hydrate(conn, fused)?;
     crate::boost::boost_results(&mut results, &crate::synonyms::QueryTerms::new(&ref_name));
     Ok(results)
 }
@@ -236,13 +229,7 @@ impl Candidates {
         let only = if matches!(scope, Scope::All) && filters.is_empty() {
             None
         } else {
-            let content = if filters.regex.is_some() {
-                "content"
-            } else {
-                "NULL"
-            };
-            let projection = format!("id, file, name, {content}");
-            let (sql, args) = scope.select(&projection, "blocks", "file", "");
+            let (sql, args) = scope.select_blocks(filters.regex.is_some());
             let mut ids = HashSet::new();
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
@@ -420,17 +407,13 @@ fn fts_search(
 // --- hydration ---
 
 /// Materialize ranked block ids as SearchResults with fused scores.
-fn hydrate(
-    conn: &rusqlite::Connection,
-    ranked: Vec<(i64, f32)>,
-    tier: impl Fn(i64) -> MatchTier,
-) -> Result<Vec<SearchResult>> {
+fn hydrate(conn: &rusqlite::Connection, ranked: Vec<(i64, f32)>) -> Result<Vec<SearchResult>> {
     if ranked.is_empty() {
         return Ok(Vec::new());
     }
     let mut results = Vec::with_capacity(ranked.len());
     let mut stmt = conn.prepare(
-        "SELECT file, block_type, name, start_line, end_line, content, start_byte
+        "SELECT file, block_type, name, start_line, end_line, content
                                  FROM blocks WHERE id = ?1",
     )?;
     for (block_id, fused) in ranked {
@@ -443,8 +426,7 @@ fn hydrate(
                 end_line: row.get::<_, i64>(4)? as usize + 1,
                 content: Some(row.get(5)?),
                 score: fused,
-                tier: tier(block_id),
-                start_byte: Some(row.get::<_, i64>(6)? as usize),
+                block_id,
             })
         });
         results.push(row?);
@@ -509,7 +491,7 @@ mod tests {
             let path = path.to_str().unwrap();
             conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
             conn.execute(
-                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, 0, ?5, '', 1)",
+                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, ?5, 1)",
                 rusqlite::params![i as i64 + 1, i.to_string(), path, name, content],
             )?;
         }

@@ -1,4 +1,4 @@
-//! Locate the same source evidence for short previews and budgeted excerpts.
+//! Choose a query-centered window for terminal previews.
 use std::collections::HashMap;
 
 use crate::synonyms::{QueryTerms, singular, stem};
@@ -72,14 +72,6 @@ impl Focus {
         }
     }
 
-    pub fn first_match(&self, line: &str) -> usize {
-        let lower = line.to_ascii_lowercase();
-        lower
-            .find(&self.phrase)
-            .or_else(|| self.words.keys().filter_map(|t| lower.find(t)).min())
-            .unwrap_or(0)
-    }
-
     pub fn preview_start(&self, content: &str, hit: &SearchResult, limit: usize) -> usize {
         let lines: Vec<_> = content.lines().collect();
         if lines.len() <= limit || limit == 0 {
@@ -89,7 +81,7 @@ impl Focus {
         anchor.saturating_sub(limit / 2).min(lines.len() - limit)
     }
 
-    pub fn anchor(&self, lines: &[&str], hit: &SearchResult, width: usize) -> usize {
+    fn anchor(&self, lines: &[&str], hit: &SearchResult, width: usize) -> usize {
         if lines.is_empty() || self.phrase.is_empty() {
             return 0;
         }
@@ -191,5 +183,29 @@ impl Focus {
             }
         }
         anchor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_pairs_explanation_with_final_action_instead_of_docstring() {
+        let content = "def run():\n    \"\"\"Retries pending tasks after shutdown.\"\"\"\n    setup()\n    prepare()\n    poll()\n    wait()\n    # Retry each task\n    # before leaving\n    # the loop.\n    dispatch()";
+        let result = SearchResult {
+            block_id: 1,
+            file: "worker.py".into(),
+            block_type: "function".into(),
+            name: "run".into(),
+            line: 1,
+            end_line: 10,
+            content: Some(content.into()),
+            score: 1.0,
+        };
+        let focus = Focus::new("retry tasks after shutdown");
+        assert_eq!(focus.preview_start(content, &result, 5), 5);
+        assert_eq!(focus.preview_start(content, &result, 1), 6);
+        let exact = Focus::new("pending tasks");
+        assert_eq!(exact.preview_start(content, &result, 1), 1);
     }
 }

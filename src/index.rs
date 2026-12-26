@@ -554,17 +554,17 @@ fn store_files(
     let parsed: Vec<_> = files
         .into_par_iter()
         .map_init(crate::extract::Extractor::new, |extractor, file| {
-            let (blocks, relations) = extractor
-                .extract_indexed(&file.path, &file.source)
+            let blocks = extractor
+                .extract(&file.path, &file.source)
                 .with_context(|| format!("extracting {}", file.path))?;
             let hash = blake3::hash(file.source.as_bytes()).to_hex().to_string();
-            Ok::<_, anyhow::Error>((file.path, file.fingerprint, hash, blocks, relations))
+            Ok::<_, anyhow::Error>((file.path, file.fingerprint, hash, blocks))
         })
         .collect();
     for result in parsed {
-        let (path, fingerprint, hash, blocks, relations) = result?;
+        let (path, fingerprint, hash, blocks) = result?;
         remove_file(conn, vectors.as_deref_mut(), &path)?;
-        catalog::insert_file(conn, &path, fingerprint, &hash, &blocks, &relations)?;
+        catalog::insert_file(conn, &path, fingerprint, &hash, &blocks)?;
     }
     Ok(())
 }
@@ -632,7 +632,6 @@ fn stats_from_conn(conn: &rusqlite::Connection) -> Result<IndexStats> {
         files: catalog::count_files(conn)?,
         blocks: catalog::count_blocks(conn)?,
         skipped: catalog::count_empty_files(conn)?,
-        relations: catalog::count_relations(conn)?,
     })
 }
 

@@ -268,10 +268,6 @@ def main():
 
     elif args.repo:
         print("Local repo evaluation is not yet implemented (Phase 2).")
-        # For Phase 2, we would:
-        # 1. build_index(repo)
-        # 2. Extract function docstrings/names using og outline --json
-        # 3. Use those as queries, matching against the file/block they came from.
         sys.exit(0)
 
 

@@ -1,3 +1,5 @@
+mod focus;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
@@ -9,12 +11,12 @@ use serde::Serialize;
 use crate::types::{OutputFormat, SearchResult};
 
 /// JSON consumers can resolve each index-relative `file` against `root`.
-pub fn print_located_json<T: Serialize>(root: &Path, results: &[T]) -> anyhow::Result<()> {
+fn print_located_json(root: &Path, results: &[SearchResult]) -> anyhow::Result<()> {
     #[derive(Serialize)]
-    struct Located<'a, T> {
+    struct Located<'a> {
         root: &'a Path,
         #[serde(flatten)]
-        result: &'a T,
+        result: &'a SearchResult,
     }
     let hits: Vec<_> = results
         .iter()
@@ -28,20 +30,20 @@ pub fn print_located_json<T: Serialize>(root: &Path, results: &[T]) -> anyhow::R
     Ok(())
 }
 
-pub(crate) fn color_enabled() -> bool {
+fn color_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
         && (std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0")
             || (io::stdout().is_terminal()
                 && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref())))
 }
 
-pub(crate) fn output_style(enabled: bool) -> impl Fn(Style) -> Style {
+fn output_style(enabled: bool) -> impl Fn(Style) -> Style {
     move |style| if enabled { style } else { Style::new() }
 }
 
 /// Escape embedded controls in display text without rewriting the bytes
 /// returned in JSON or NUL-delimited paths. Source indentation may use tabs.
-pub fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
+fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
     let escape = |ch: char| ch.is_control() && !(preserve_tab && ch == '\t');
     if !value.chars().any(escape) {
         return Cow::Borrowed(value);
@@ -59,7 +61,7 @@ pub fn printable(value: &str, preserve_tab: bool) -> Cow<'_, str> {
 
 /// Prefer short paths under the calling directory; otherwise print an
 /// absolute path rather than a path relative to an implicit index root.
-pub(crate) fn display_paths(root: &Path) -> impl Fn(&str) -> PathBuf + '_ {
+fn display_paths(root: &Path) -> impl Fn(&str) -> PathBuf + '_ {
     let cwd = std::env::current_dir().and_then(|p| p.canonicalize()).ok();
     move |file| {
         let abs = root.join(file);
@@ -133,7 +135,7 @@ fn print_default(
     let style = output_style(color);
     let mut out = io::stdout().lock();
 
-    let focus = preview_query.map(crate::evidence::Focus::new);
+    let focus = preview_query.map(focus::Focus::new);
     let highlight_terms = highlight_query.filter(|_| color).map(query_highlight_terms);
     let path_style = style(Style::new().cyan());
     let line_style = style(Style::new().yellow());

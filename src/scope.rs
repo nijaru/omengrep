@@ -1,4 +1,4 @@
-//! One scope contract for search, similarity, outline, and context.
+//! One scope contract for search and similarity.
 
 use std::path::Path;
 
@@ -30,23 +30,13 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// SQL fragments must be trusted; `filter` is empty or starts with ` AND `.
-    pub(crate) fn select(
-        &self,
-        projection: &str,
-        table: &str,
-        column: &str,
-        filter: &str,
-    ) -> (String, Vec<String>) {
-        let select = format!("SELECT {projection} FROM {table} WHERE");
-        let col = format!("{column} COLLATE BINARY");
+    pub(crate) fn select_blocks(&self, include_content: bool) -> (String, Vec<String>) {
+        let content = if include_content { "content" } else { "NULL" };
+        let select = format!("SELECT id, file, name, {content} FROM blocks WHERE");
         match *self {
-            Self::All => (format!("{select} 1 = 1{filter}"), Vec::new()),
-            Self::File(path) => (
-                format!("{select} {col} = ?1{filter}"),
-                vec![path.to_string()],
-            ),
-            Self::Empty => (format!("{select} 0{filter}"), Vec::new()),
+            Self::All => (format!("{select} 1"), Vec::new()),
+            Self::File(path) => (format!("{select} file = ?1"), vec![path.to_string()]),
+            Self::Empty => (format!("{select} 0"), Vec::new()),
             Self::Directory(prefix) => {
                 let separator = std::path::MAIN_SEPARATOR as u8;
                 // Every descendant starts with `prefix + separator`. Bumping
@@ -58,8 +48,8 @@ impl<'a> Scope<'a> {
                 // each index lookup independently instead of scanning for an OR.
                 (
                     format!(
-                        "{select} {col} = ?1{filter} UNION ALL \
-                         {select} {col} >= ?2 AND {col} < ?3{filter}"
+                        "{select} file = ?1 UNION ALL \
+                         {select} file >= ?2 AND file < ?3"
                     ),
                     vec![prefix.to_string(), lower, upper],
                 )
@@ -88,12 +78,16 @@ mod tests {
             "MXod/a.rs",
         ] {
             conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [native(file)])?;
+            conn.execute(
+                "INSERT INTO blocks VALUES (NULL, ?1, ?1, 'function', '', 0, 0, '', 1)",
+                [native(file)],
+            )?;
         }
         let select = |scope: Scope<'_>| -> Result<Vec<String>> {
-            let (sql, args) = scope.select("path", "files", "path", "");
-            let mut stmt = conn.prepare(&format!("{sql} ORDER BY path"))?;
+            let (sql, args) = scope.select_blocks(false);
+            let mut stmt = conn.prepare(&format!("{sql} ORDER BY file"))?;
             Ok(stmt
-                .query_map(params_from_iter(args), |r| r.get(0))?
+                .query_map(params_from_iter(args), |r| r.get(1))?
                 .collect::<rusqlite::Result<_>>()?)
         };
         assert_eq!(
@@ -114,13 +108,13 @@ mod tests {
         crate::catalog::init_schema(&conn)?;
         conn.execute_batch(
             &"INSERT INTO files VALUES ('src/a.rs', 0, 0, 0, ''), ('other/a.rs', 0, 0, 0, '');
-             INSERT INTO blocks VALUES (1, 'a', 'src/a.rs', 'function', '', 0, 0, 0, '', '', 1);
+             INSERT INTO blocks VALUES (1, 'a', 'src/a.rs', 'function', '', 0, 0, '', 1);
              WITH RECURSIVE ids(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM ids WHERE i<100)
-             INSERT INTO blocks SELECT i, i, 'other/a.rs', 'function', '', 0, 0, 0, '', '', 1 FROM ids;"
+             INSERT INTO blocks SELECT i, i, 'other/a.rs', 'function', '', 0, 0, '', 1 FROM ids;"
                 .replace('/', std::path::MAIN_SEPARATOR_STR),
         )?;
         let scope = Scope::Directory("src");
-        let (sql, args) = scope.select("id, file, name, content", "blocks", "file", "");
+        let (sql, args) = scope.select_blocks(true);
         let mut stmt = conn.prepare(&sql)?;
         let ids = stmt
             .query_map(params_from_iter(args), |row| row.get::<_, i64>(0))?

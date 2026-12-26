@@ -1,19 +1,15 @@
-//! omengrep: semantic code search on owned SQLite + mmap storage.
+//! omengrep: local semantic search on owned SQLite + mmap storage.
 //!
 //! [index] owns immutable generations, [search] resolves user queries and
 //! scopes, and [retrieve] ranks results inside an opened generation.
-//! [context] uses the same catalog for outlines and ranked summaries.
 
 mod boost;
 mod catalog;
-pub mod context;
-pub mod evidence;
 pub mod extract;
 pub mod index;
 pub mod manifest;
 pub mod model;
 pub mod output;
-pub mod relations;
 pub mod retrieve;
 mod scan;
 mod scope;

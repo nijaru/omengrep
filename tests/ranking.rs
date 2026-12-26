@@ -1,0 +1,164 @@
+use assert_cmd::Command;
+use serde_json::Value;
+use std::fs;
+use tempfile::tempdir;
+
+fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
+    let result = Command::cargo_bin("og")
+        .unwrap()
+        .current_dir(root)
+        .args(args)
+        .arg("--json")
+        .env("OG_AUTO_BUILD", "1")
+        .assert()
+        .code(code);
+    serde_json::from_slice(&result.get_output().stdout).unwrap()
+}
+
+#[test]
+fn adjacent_comment_keeps_both_citations_and_respects_filters() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("src.rs"),
+        "/// Quasar buffering.\r\nfn drain() {}\r\n",
+    )
+    .unwrap();
+    let hits = run(root, &["quasar", "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[1]["name"], "drain");
+    assert_eq!(hits[1]["line"], 2);
+    assert_eq!(hits[1]["content"], "fn drain() {}");
+    for flags in [["--regex", "Quasar"], ["-n", "1"]] {
+        let filtered = run(root, &["quasar", "--no-semantic", flags[0], flags[1]], 0);
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["line"], 1);
+    }
+    for comment in [
+        "/// Quasar.\n",
+        "//! Quasar.",
+        "const X: &str = \"Quasar\";",
+    ] {
+        fs::write(root.join("src.rs"), format!("{comment}\nfn drain() {{}}\n")).unwrap();
+        assert_eq!(
+            run(root, &["quasar", "--no-semantic"], 0)
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{comment}"
+        );
+    }
+}
+
+#[test]
+fn task_vocabulary_finds_compound_symbols_without_a_model() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("main.rs"),
+        "fn gc_generations() {}\nfn cleanup() {}\nfn gc_cache() {}\n",
+    )
+    .unwrap();
+    let hits = run(
+        root,
+        &["cleanup obsolete generation", "--no-semantic", "-n", "1"],
+        0,
+    );
+    assert_eq!(hits[0]["name"], "gc_generations");
+    let hits = run(root, &["cleanup", "--no-semantic", "-n", "1"], 0);
+    assert_eq!(hits[0]["name"], "cleanup");
+}
+
+#[test]
+fn live_code_outranks_fixture_copies_before_limiting() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["fixtures", "src"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(
+            root.join(dir).join("storage.rs"),
+            "fn persist_checkpoint() { write_checkpoint_record(); }",
+        )
+        .unwrap();
+    }
+    for query in ["persist_checkpoint", "persist checkpoint record"] {
+        let hits = run(root, &["--no-semantic", "-n", "1", query, "."], 0);
+        assert_eq!(hits[0]["file"], "src/storage.rs", "{query}");
+        let scoped = run(root, &["--no-semantic", "-n", "1", query, "fixtures"], 0);
+        assert_eq!(scoped[0]["file"], "fixtures/storage.rs");
+    }
+    let hits = run(
+        root,
+        &["--no-semantic", "persist checkpoint fixture", "."],
+        0,
+    );
+    // Identical text still has a small RRF rank difference. Neither
+    // copy should carry a fixture penalty when fixtures were requested.
+    assert!(hits[1]["score"].as_f64().unwrap() > 0.9 * hits[0]["score"].as_f64().unwrap());
+}
+
+#[test]
+fn related_word_forms_reach_the_implementation_without_prefix_matches() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let padding = "    work();\n".repeat(32);
+    let source = format!(
+        "fn run() {{\n{padding}    constrain_retries();\n{padding}}}\nfn unrelated() {{ constraint_table(); }}\n"
+    );
+    fs::write(root.join("lib.rs"), source).unwrap();
+    let query = "constraining throughput";
+    let hits = run(root, &[query, "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["name"], "run");
+    Command::cargo_bin("og")
+        .unwrap()
+        .current_dir(root)
+        .args([query, "--no-semantic", "-C", "1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("constrain_retries"));
+    run(root, &["constraining", "--no-semantic"], 1);
+}
+
+#[test]
+fn adjacent_terms_surface_an_explanation_over_repeated_isolated_words() {
+    let tmp = tempdir().unwrap();
+    let mut source = String::from("fn recover() { /* preserve the journal cursor */ resume(); }\n");
+    for i in 0..20 {
+        source.push_str(&format!(
+            "fn attempt_{i}() {{ journal(); read(); cursor(); journal(); read(); cursor(); }}\n"
+        ));
+    }
+    fs::write(tmp.path().join("lib.rs"), source).unwrap();
+    let hits = run(
+        tmp.path(),
+        &["restore journal cursor?", "--no-semantic", "-n", "1"],
+        0,
+    );
+    assert_eq!(hits[0]["name"], "recover");
+}
+
+#[test]
+fn compound_file_stem_favors_the_relevant_documented_method() {
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("other.rs"),
+        "/// Restore journal checkpoint on replay.\nfn resume() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("journal-replay.rs"),
+        "/// Restore journal checkpoint.\nfn resume() {}\n",
+    )
+    .unwrap();
+    let hits = run(
+        tmp.path(),
+        &["journal checkpoint replay", "--no-semantic", "-n", "2"],
+        0,
+    );
+    assert_eq!(hits[0]["file"], "journal-replay.rs");
+    assert_eq!(hits[1]["file"], "journal-replay.rs");
+    assert_eq!(hits[1]["name"], "resume");
+}

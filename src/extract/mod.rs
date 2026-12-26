@@ -1,5 +1,4 @@
 pub mod languages;
-mod occurrences;
 pub mod queries;
 pub mod text;
 
@@ -36,30 +35,12 @@ impl Extractor {
 
     /// Extract blocks from a file.
     pub fn extract(&mut self, file_path: &str, content: &str) -> Result<Vec<Block>> {
-        self.extract_inner(file_path, content, None)
-    }
-
-    pub(crate) fn extract_indexed(
-        &mut self,
-        file_path: &str,
-        content: &str,
-    ) -> Result<(Vec<Block>, Vec<crate::relations::Relation>)> {
-        let mut relations = Vec::new();
-        let blocks = self.extract_inner(file_path, content, Some(&mut relations))?;
-        Ok((blocks, relations))
-    }
-
-    fn extract_inner(
-        &mut self,
-        file_path: &str,
-        content: &str,
-        relations: Option<&mut Vec<crate::relations::Relation>>,
-    ) -> Result<Vec<Block>> {
         let ext = Path::new(file_path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| format!(".{}", e.to_lowercase()))
             .unwrap_or_default();
+
         let rel_path = file_path;
 
         // Text/doc files: use chunk-based extraction
@@ -86,9 +67,6 @@ impl Extractor {
             return Ok(text::fallback_passages(rel_path, content));
         };
 
-        if let Some(out) = relations {
-            *out = occurrences::collect(file_path, content, &tree);
-        }
         let mut cursor = tree_sitter::QueryCursor::new();
         let mut matches = cursor.matches(query, tree.root_node(), content_bytes);
 
@@ -126,24 +104,25 @@ impl Extractor {
             let semantic_node = decorated_inner_definition(&node).unwrap_or(node);
             let kind = decorated_block_type(&semantic_node).unwrap_or(capture_name);
             let is_container = CONTAINER_TYPES.contains(&kind);
-            let body = body_node(semantic_node, is_container);
-            let skeleton = body.map(|body| extract_skeleton(node, body, content));
 
             // Keep the declaration searchable without repeating the members' bodies.
             // Only shorten when a real nested capture follows inside the body.
-            let header = body.and_then(|body| {
-                if !is_container || body.start_byte() <= start {
-                    return None;
-                }
-                let brace = usize::from(content[body.byte_range()].starts_with('{'));
-                let header_end = body.start_byte() + brace;
-                let rest = &captures[i + 1..];
-                let first_in_body =
-                    rest.partition_point(|(next, _)| next.start_byte() < header_end);
-                rest.get(first_in_body)
-                    .filter(|(next, _)| next.end_byte() <= body.end_byte())
-                    .map(|_| content[start..header_end].trim_end())
-            });
+            let header = is_container
+                .then(|| body_node(semantic_node))
+                .flatten()
+                .and_then(|body| {
+                    if body.start_byte() <= start {
+                        return None;
+                    }
+                    let brace = usize::from(content[body.byte_range()].starts_with('{'));
+                    let header_end = body.start_byte() + brace;
+                    let rest = &captures[i + 1..];
+                    let first_in_body =
+                        rest.partition_point(|(next, _)| next.start_byte() < header_end);
+                    rest.get(first_in_body)
+                        .filter(|(next, _)| next.end_byte() <= body.end_byte())
+                        .map(|_| content[start..header_end].trim_end())
+                });
             let (end, end_row) = if let Some(header) = header {
                 (
                     start + header.len(),
@@ -159,10 +138,8 @@ impl Extractor {
                 block_type: kind.to_string(),
                 name: extract_name(&semantic_node, content_bytes),
                 start_line,
-                start_byte: start,
                 end_line: end_row - usize::from(node_text.ends_with('\n')),
                 content: node_text.to_string(),
-                skeleton: skeleton.unwrap_or_else(|| node_text.to_string()),
             });
             // A nested capture must not move the coverage frontier backwards.
             if end > covered {
@@ -177,15 +154,6 @@ impl Extractor {
             covered_line,
         );
         Ok(blocks)
-    }
-
-    #[cfg(test)]
-    fn extract_relations(
-        &mut self,
-        file: &str,
-        content: &str,
-    ) -> Result<Vec<crate::relations::Relation>> {
-        Ok(self.extract_indexed(file, content)?.1)
     }
 }
 
@@ -272,8 +240,8 @@ fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
     "anonymous".to_string()
 }
 
-fn body_node(node: Node<'_>, is_container: bool) -> Option<Node<'_>> {
-    if is_container && let Some(body) = node.child_by_field_name("body") {
+fn body_node(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(body) = node.child_by_field_name("body") {
         return Some(body);
     }
 
@@ -298,34 +266,9 @@ fn body_node(node: Node<'_>, is_container: bool) -> Option<Node<'_>> {
         .find(|child| body_types.contains(&child.kind()))
 }
 
-/// Extract a skeleton representation of a block by omitting its body node.
-fn extract_skeleton(node: Node<'_>, body: Node<'_>, source: &str) -> String {
-    let body_text = &source[body.byte_range()];
-    let placeholder = if body_text.starts_with('{') && body_text.ends_with('}') {
-        "{ ... }"
-    } else if body_text.starts_with(':') {
-        ": ..."
-    } else {
-        "..."
-    };
-    format!(
-        "{}{placeholder}{}",
-        &source[node.start_byte()..body.start_byte()],
-        &source[body.end_byte()..node.end_byte()],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use crate::extract::Extractor;
-    use crate::relations::RelationKind;
-
-    fn names(rels: &[crate::relations::Relation], kind: RelationKind) -> Vec<(&str, usize)> {
-        rels.iter()
-            .filter(|r| r.kind == kind)
-            .map(|r| (r.name.as_str(), r.start_line))
-            .collect()
-    }
 
     #[test]
     fn same_line_arrows_have_distinct_byte_range_keys() {
@@ -359,7 +302,6 @@ mod tests {
             assert_eq!(blocks[0].name, "JobRunner");
             assert_eq!(blocks[0].block_type, "class");
             assert_eq!(blocks[0].content, "class JobRunner {");
-            assert_eq!(blocks[0].skeleton, "class JobRunner { ... }");
             assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 0));
             assert_eq!(blocks[1].content, "limit = 10;");
             assert_eq!((blocks[1].start_line, blocks[1].end_line), (1, 1));
@@ -444,121 +386,5 @@ class DecoratedThing:
         assert_eq!(matching[0].block_type, "class");
         assert_eq!(matching[0].content, "@dataclass\nclass DecoratedThing:");
         assert!(blocks.iter().any(|block| block.name == "method"));
-    }
-
-    #[test]
-    fn rust_relations_record_calls_imports_and_locations_without_resolving() {
-        let source = "use std::collections::HashMap;\nuse crate::foo::{Bar, Baz as Qux};\n\nfn main() {\n    let x = parse_config();\n    helper::run();\n    self.method();\n}\n";
-        let rels = Extractor::new()
-            .extract_relations("main.rs", source)
-            .unwrap();
-        assert_eq!(
-            names(&rels, RelationKind::Import),
-            [("HashMap", 0), ("Bar", 1), ("Baz", 1)]
-        );
-        assert_eq!(
-            names(&rels, RelationKind::Call),
-            [("parse_config", 4), ("run", 5), ("method", 6)]
-        );
-        // The call name span covers exactly the leaf identifier.
-        let call = rels.iter().find(|r| r.name == "parse_config").unwrap();
-        assert_eq!(&source[call.start_byte..call.end_byte], "parse_config");
-        assert_eq!(call.start_column, 12);
-        // Definitions and the `self` receiver are not references.
-        assert!(
-            !rels
-                .iter()
-                .any(|r| r.kind == RelationKind::Reference && r.name == "main")
-        );
-        assert!(!rels.iter().any(|r| r.name == "self"));
-    }
-
-    #[test]
-    fn python_and_javascript_relations_record_import_bindings_not_modules() {
-        let py = Extractor::new().extract_relations(
-            "app.py",
-            "import os.path\nfrom foo import bar, baz as qux\n\ndef f():\n    parse_config()\n    obj.method()\n",
-        ).unwrap();
-        assert_eq!(
-            names(&py, RelationKind::Import),
-            [("os", 0), ("bar", 1), ("baz", 1)]
-        );
-        assert_eq!(
-            names(&py, RelationKind::Call),
-            [("parse_config", 4), ("method", 5)]
-        );
-
-        let js = Extractor::new().extract_relations(
-            "app.js",
-            "import {alpha, beta as b} from 'mod';\nimport def from 'defmod';\nfunction f() { parseConfig(); }\n",
-        ).unwrap();
-        assert_eq!(
-            names(&js, RelationKind::Import),
-            [("alpha", 0), ("beta", 0), ("def", 1)]
-        );
-        assert_eq!(names(&js, RelationKind::Call), [("parseConfig", 2)]);
-    }
-
-    #[test]
-    fn go_relations_record_import_paths_and_selector_calls() {
-        let rels = Extractor::new().extract_relations(
-            "main.go",
-            "package main\nimport (\"fmt\"; \"os\")\nfunc f() { parseConfig(); fmt.Println(1) }\n",
-        ).unwrap();
-        assert_eq!(names(&rels, RelationKind::Import), [("fmt", 1), ("os", 1)]);
-        assert_eq!(
-            names(&rels, RelationKind::Call),
-            [("parseConfig", 2), ("Println", 2)]
-        );
-    }
-
-    #[test]
-    fn computed_calls_do_not_call_the_subscript() {
-        for (file, source) in [
-            ("a.py", "handlers[index](payload)"),
-            ("a.js", "handlers[index](payload);"),
-            ("a.rs", "fn main(){ handlers[index](payload); }"),
-        ] {
-            let rels = Extractor::new().extract_relations(file, source).unwrap();
-            assert!(
-                names(&rels, RelationKind::Call).is_empty(),
-                "{file}: {rels:?}"
-            );
-            assert!(names(&rels, RelationKind::Reference).contains(&("index", 0)));
-        }
-    }
-
-    #[test]
-    fn qualified_values_are_references_but_declarations_are_not() {
-        let rels = Extractor::new()
-            .extract_relations(
-                "a.rs",
-                "fn refresh() {}\nfn run(){ let f=crate::refresh; crate::refresh(); }",
-            )
-            .unwrap();
-        assert_eq!(
-            names(&rels, RelationKind::Reference)
-                .into_iter()
-                .filter(|(name, _)| *name == "refresh")
-                .collect::<Vec<_>>(),
-            [("refresh", 1)]
-        );
-        assert_eq!(names(&rels, RelationKind::Call), [("refresh", 1)]);
-    }
-
-    #[test]
-    fn text_and_unknown_files_yield_no_relations() {
-        assert!(
-            Extractor::new()
-                .extract_relations("notes.md", "parse_config()\n")
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            Extractor::new()
-                .extract_relations("data.xyz", "parse_config()\n")
-                .unwrap()
-                .is_empty()
-        );
     }
 }

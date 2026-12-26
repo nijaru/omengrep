@@ -1,14 +1,10 @@
-//! og CLI: search, similar, build, status, clean, outline, context, model.
+//! og CLI: search, similar, build, status, clean, model.
 //! usage-rs surface: one declaration drives parsing, help, dispatch,
 //! and the portable spec (docs/completions via usage-cli).
 
 pub mod build;
 pub mod clean;
-pub mod context;
-mod discovery;
-mod investigate;
 pub mod model;
-pub mod outline;
 pub mod search;
 pub mod status;
 
@@ -16,7 +12,7 @@ use std::path::PathBuf;
 
 use usage::{Args, Cli, Run, Subcommands};
 
-/// Semantic code search — hybrid BM25 + vectors
+/// Local semantic search for code and text
 #[derive(Cli)]
 // unknown_flags = "error": clap parity — a mistyped flag must be a hard
 // error, not silently swallowed into the query positional (the default
@@ -116,14 +112,6 @@ impl SearchOptions {
 #[derive(Subcommands)]
 #[usage(run)]
 enum Command {
-    /// Gather source excerpts and possible related definitions
-    Explore(investigate::Explore),
-    /// Find syntactic occurrences of a name (not resolved targets)
-    Refs(investigate::Refs),
-    /// Rank file paths without indexing
-    Files(discovery::Files),
-    /// Read a source block by file:line or file#name without indexing
-    Show(discovery::Show),
     /// Find code similar to an indexed block
     Similar(Similar),
     /// Build or update index
@@ -132,10 +120,6 @@ enum Command {
     Status(Status),
     /// Delete index
     Clean(Clean),
-    /// Show block structure of an indexed file
-    Outline(Outline),
-    /// Show ranked files and symbols for compact code context
-    Context(Context),
     /// Embedding model management
     Model(Model),
 }
@@ -198,50 +182,6 @@ struct Clean {
 }
 
 #[derive(Args)]
-struct Outline {
-    /// File or directory to outline
-    #[usage(default = ".")]
-    path: PathBuf,
-    /// JSON output
-    #[usage(short = 'j', long)]
-    json: bool,
-    /// Output full function/class signatures without bodies
-    #[usage(long)]
-    skeleton: bool,
-    /// Token budget for packed output (~4 chars/token)
-    #[usage(long, default = "8000")]
-    max_tokens: usize,
-    /// Suppress progress
-    #[usage(short = 'q', long)]
-    quiet: bool,
-}
-
-#[derive(Args)]
-struct Context {
-    /// File or directory to summarize
-    #[usage(default = ".")]
-    path: PathBuf,
-    /// Number of files to show
-    #[usage(short = 'n', default = "12")]
-    num_files: usize,
-    /// Number of symbols per file
-    #[usage(long, name = "symbols", default = "5")]
-    symbols_per_file: usize,
-    /// JSON output
-    #[usage(short = 'j', long)]
-    json: bool,
-    /// Include skeleton snippets
-    #[usage(long)]
-    skeleton: bool,
-    /// Token budget for packed output (~4 chars/token)
-    #[usage(long, default = "8000")]
-    max_tokens: usize,
-    /// Suppress progress
-    #[usage(short = 'q', long)]
-    quiet: bool,
-}
-
-#[derive(Args)]
 struct Model {
     #[usage(subcommand)]
     command: Option<ModelAction>,
@@ -279,34 +219,6 @@ impl Run for Clean {
     type Output = anyhow::Result<()>;
     fn run(self) -> Self::Output {
         clean::run(&self.path, self.quiet)
-    }
-}
-
-impl Run for Outline {
-    type Output = anyhow::Result<()>;
-    fn run(self) -> Self::Output {
-        outline::run(&outline::OutlineParams {
-            path: &self.path,
-            json: self.json,
-            skeleton: self.skeleton,
-            max_tokens: self.max_tokens,
-            quiet: self.quiet,
-        })
-    }
-}
-
-impl Run for Context {
-    type Output = anyhow::Result<()>;
-    fn run(self) -> Self::Output {
-        context::run(&context::ContextParams {
-            path: &self.path,
-            num_files: self.num_files,
-            symbols_per_file: self.symbols_per_file,
-            json: self.json,
-            skeleton: self.skeleton,
-            max_tokens: self.max_tokens,
-            quiet: self.quiet,
-        })
     }
 }
 
@@ -371,13 +283,12 @@ mod spec_tests {
     }
 
     // Long-flag spellings pinned where clap names differed from
-    // kebab-case (`--symbols`, `--type`) and dispatch stays intact.
+    // kebab-case (`--type`) and dispatch stays intact.
     #[test]
     fn pinned_flag_spellings_parse() {
         for words in [
             vec!["-t", "py", "q", "."],
             vec!["--type", "py", "q", "."],
-            vec!["context", "--symbols", "7", "."],
             vec!["--no-semantic", "q", "."],
             vec!["--no-content", "q", "."],
             vec!["--code-only", "q", "."],

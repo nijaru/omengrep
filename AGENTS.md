@@ -1,6 +1,8 @@
 # omengrep (og)
 
-**Semantic code search — static embeddings + BM25, owned SQLite storage**
+**Local semantic search for code and text — static embeddings + BM25, owned SQLite storage**
+
+Keep `og "query" [path]` the primary interface. Prioritize fast, relevant matches and precise source locations over repository navigation or agent workflows.
 
 ## Quick Reference
 
@@ -11,8 +13,6 @@ og "query" ./src                      # Search; auto-index a small directory
 og build ./src                        # Warm, build, or repair explicitly
 og similar 'file.rs#func'              # Find similar code (by name)
 og similar file.rs:42                 # Find similar code (by line)
-og outline ./src --skeleton           # Structural signatures
-og context ./src                      # Ranked file/symbol context
 cargo test                            # Run tests
 ```
 
@@ -58,8 +58,7 @@ src/
 ├── vectors.rs      # mmap fp16 sidecar, rayon exact scan, position-addressed writer
 ├── retrieve.rs     # BM25 + trigram + vector channels, RRF fusion
 ├── search.rs       # Query surface incl. file#name / file:line refs
-├── context/        # Outline + ranked context packing
-├── scope.rs        # Shared path scoping for search, outline, and context
+├── scope.rs        # Shared path scoping for search and similarity
 ├── model/          # Embedder trait, native potion loader, deterministic test embedder
 ├── extract/        # Tree-sitter extraction coordinator (25 languages)
 ├── scan.rs         # File walker (ignore crate, gitignore-aware)
@@ -119,7 +118,7 @@ bench/              # Benchmarks and frozen corpora; not shipped in the package
 - Exit codes: 0 = match found, 1 = no match, 2 = error
 - `og similar` takes `file#name` or `file:line`; ordinary queries are always text.
 - `--no-semantic` avoids model loading on both search and build. Semantic queries fill in missing vectors against the same catalog.
-- Search, similarity, outline, and context JSON paths use `root` + `file`; text paths resolve from the calling directory.
+- Search and similarity JSON paths use `root` + `file`; text paths resolve from the calling directory.
 - Output formats: default (colored), `--json`, `--no-content`, `-l` (files only)
 - Release tags build GitHub binaries and update Homebrew independently of crates.io. Manual Release dispatch defaults to build-only; publish `omengrep` by dispatching from the public release tag with `publish-crate` enabled.
 

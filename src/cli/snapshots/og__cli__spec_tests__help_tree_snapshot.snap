@@ -4,20 +4,14 @@ expression: tree
 ---
 === og ===
 og 0.0.4
-Semantic code search — hybrid BM25 + vectors
+Local semantic search for code and text
 
 Usage: og [FLAGS] [QUERY] [PATH] <SUBCOMMAND>
 
 Commands:
   build    Build or update index
   clean    Delete index
-  context  Show ranked files and symbols for compact code context
-  explore  Gather source excerpts and possible related definitions
-  files    Rank file paths without indexing
   model    Embedding model management
-  outline  Show block structure of an indexed file
-  refs     Find syntactic occurrences of a name (not resolved targets)
-  show     Read a source block by file:line or file#name without indexing
   similar  Find code similar to an indexed block
   status   Show index status
   help     Print this message or the help of the given subcommand(s)
@@ -45,66 +39,6 @@ Flags:
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
   -V, --version            Print version
-
-=== og explore ===
-Gather source excerpts and possible related definitions
-
-Usage: og explore [FLAGS] <QUERY> [PATHS]…
-
-Arguments:
-  <QUERY>   Words describing the task
-  [PATHS]…  Files or directories to investigate
-
-Flags:
-      --also <ALSO>      Additional query to investigate in the same snapshot
-                         (repeatable)
-      --budget <BUDGET>  Approximate source token budget
-                         (default: 2000)
-  -n <NUM_RESULTS>       Maximum excerpts
-                         (default: 10)
-      --no-semantic      Skip vector search and model loading
-  -j, --json             Return structured excerpts
-  -h, --help             Print help
-
-=== og refs ===
-Find syntactic occurrences of a name (not resolved targets)
-
-Usage: og refs [-j --json] <NAME> [PATH]
-
-Arguments:
-  <NAME>  Exact identifier, not a resolved symbol
-  [PATH]  Existing indexed scope
-
-Flags:
-  -j, --json  Return structured occurrences
-  -h, --help  Print help
-
-=== og files ===
-Rank file paths without indexing
-
-Usage: og files [-n <NUM_RESULTS>] [-j --json] <QUERY> [PATHS]…
-
-Arguments:
-  <QUERY>   Words or identifier to look for in file paths
-  [PATHS]…  Files or directories to search (default: current directory)
-
-Flags:
-  -n <NUM_RESULTS>  Number of results
-                    (default: 10)
-  -j, --json        JSON output
-  -h, --help        Print help
-
-=== og show ===
-Read a source block by file:line or file#name without indexing
-
-Usage: og show [-j --json] <REFERENCE>
-
-Arguments:
-  <REFERENCE>  Reference block as FILE:LINE (1-based) or FILE#NAME
-
-Flags:
-  -j, --json  JSON output
-  -h, --help  Print help
 
 === og similar ===
 Find code similar to an indexed block
@@ -176,45 +110,6 @@ Arguments:
 Flags:
   -q, --quiet  Suppress the removal confirmation
   -h, --help   Print help
-
-=== og outline ===
-Show block structure of an indexed file
-
-Usage: og outline [FLAGS] [PATH]
-
-Arguments:
-  [PATH]  File or directory to outline
-          (default: .)
-
-Flags:
-  -j, --json                     JSON output
-      --skeleton                 Output full function/class signatures without
-                                 bodies
-      --max-tokens <MAX_TOKENS>  Token budget for packed output (~4 chars/token)
-                                 (default: 8000)
-  -q, --quiet                    Suppress progress
-  -h, --help                     Print help
-
-=== og context ===
-Show ranked files and symbols for compact code context
-
-Usage: og context [FLAGS] [PATH]
-
-Arguments:
-  [PATH]  File or directory to summarize
-          (default: .)
-
-Flags:
-  -n <NUM_FILES>                 Number of files to show
-                                 (default: 12)
-      --symbols <SYMBOLS>        Number of symbols per file
-                                 (default: 5)
-  -j, --json                     JSON output
-      --skeleton                 Include skeleton snippets
-      --max-tokens <MAX_TOKENS>  Token budget for packed output (~4 chars/token)
-                                 (default: 8000)
-  -q, --quiet                    Suppress progress
-  -h, --help                     Print help
 
 === og model ===
 Embedding model management

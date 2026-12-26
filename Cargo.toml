@@ -2,7 +2,7 @@
 name = "omengrep"
 version = "0.0.4"
 edition = "2024"
-description = "Local semantic code search with keywords and static embeddings"
+description = "Local semantic search for code and text with keywords and static embeddings"
 license = "MIT"
 repository = "https://github.com/nijaru/omengrep"
 readme = "README.md"

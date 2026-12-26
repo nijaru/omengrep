@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Removed `outline` and `context` and the unreleased `explore`, `refs`, `files`, and `show` commands. These words now work as ordinary queries.
+- Dropped navigation data from the index. Run `og build` once at the root of each existing index to upgrade to schema 7.
+
 ## [0.0.4] - 2026-11-30
 
 Complete Rust rewrite on owned storage (no OmenDB, no ONNX runtime). The

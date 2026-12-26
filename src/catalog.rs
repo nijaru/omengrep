@@ -6,15 +6,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
-use crate::relations::Relation;
 use crate::scan::Fingerprint;
 use crate::types::{Block, block_text};
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 4 adds change timestamps, pending vectors, and source-span keys.
-/// Version 5 adds the file-local `relations` table (calls, imports,
-/// references) derived deterministically from file contents.
-pub const SCHEMA_VERSION: i64 = 6;
+/// Version 7 drops navigation-only occurrences, offsets and skeletons.
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -33,10 +30,9 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     // SQLite database must not pass the generation's health check.
     for sql in [
         "SELECT path, size, mtime, ctime, hash FROM files LIMIT 0",
-        "SELECT id, file, block_type, name, start_line, end_line, start_byte, content, skeleton, vector_pending FROM blocks LIMIT 0",
+        "SELECT id, file, block_type, name, start_line, end_line, content, vector_pending FROM blocks LIMIT 0",
         "SELECT rowid FROM block_fts WHERE block_fts MATCH 'check' LIMIT 0",
         "SELECT rowid FROM block_trigram WHERE block_trigram MATCH 'check' LIMIT 0",
-        "SELECT file, name, kind, start_line, end_line, start_column, end_column, start_byte, end_byte FROM relations LIMIT 0",
     ] {
         conn.prepare(sql)
             .with_context(|| format!("catalog {} has an unreadable schema", path.display()))?;
@@ -63,9 +59,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             name TEXT NOT NULL,
             start_line INTEGER NOT NULL,
             end_line INTEGER NOT NULL,
-            start_byte INTEGER NOT NULL,
             content TEXT NOT NULL,
-            skeleton TEXT NOT NULL,
             vector_pending INTEGER NOT NULL DEFAULT 1 CHECK(vector_pending IN (0, 1))
         );
 
@@ -94,24 +88,6 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-
-        -- File-local identifier occurrences. `name` is a leaf identifier
-        -- as written; no target is resolved. Rows are rewritten with the
-        -- owning file on every incremental update and deleted with it.
-        CREATE TABLE IF NOT EXISTS relations (
-            id INTEGER PRIMARY KEY,
-            file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL CHECK(kind IN ('call', 'import', 'reference')),
-            start_line INTEGER NOT NULL,
-            end_line INTEGER NOT NULL,
-            start_column INTEGER NOT NULL,
-            end_column INTEGER NOT NULL,
-            start_byte INTEGER NOT NULL,
-            end_byte INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_relations_file ON relations(file,kind,start_byte);
-        CREATE INDEX IF NOT EXISTS idx_relations_name_kind ON relations(name, kind);
         "#,
     )?;
     Ok(())
@@ -150,7 +126,6 @@ pub fn delete_file(conn: &Connection, rel_path: &str) -> Result<Vec<i64>> {
         tx.execute("DELETE FROM block_fts WHERE rowid = ?1", params![id])?;
         tx.execute("DELETE FROM block_trigram WHERE rowid = ?1", params![id])?;
     }
-    tx.execute("DELETE FROM relations WHERE file = ?1", params![rel_path])?;
     // Files row delete cascades to blocks (FK ON DELETE CASCADE).
     tx.execute("DELETE FROM files WHERE path = ?1", params![rel_path])?;
     tx.commit()?;
@@ -171,24 +146,17 @@ pub fn count_empty_files(conn: &Connection) -> Result<usize> {
     Ok(n as usize)
 }
 
-pub fn count_relations(conn: &Connection) -> Result<usize> {
-    Ok(conn.query_row("SELECT COUNT(*) FROM relations", [], |r| r.get::<_, i64>(0))? as usize)
-}
-
 pub fn count_files(conn: &Connection) -> Result<usize> {
     Ok(conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))? as usize)
 }
 
 /// Insert a file and its blocks, initially with vectors pending.
-/// Relations are inserted in the same transaction so a file is never
-/// published with blocks but without (or with stale) occurrences.
 pub(crate) fn insert_file(
     conn: &Connection,
     rel_path: &str,
     fingerprint: Fingerprint,
     hash: &str,
     blocks: &[Block],
-    relations: &[Relation],
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -206,8 +174,8 @@ pub(crate) fn insert_file(
         let text = block_text(&block.block_type, &block.name, &block.content);
         let searchable = crate::tokenize::split_identifiers(&text);
         tx.execute(
-            "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content, skeleton, start_byte)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 block.id,
                 block.file,
@@ -216,8 +184,6 @@ pub(crate) fn insert_file(
                 block.start_line as i64,
                 block.end_line as i64,
                 block.content,
-                block.skeleton,
-                block.start_byte as i64,
             ],
         )?;
         let block_id = tx.last_insert_rowid();
@@ -232,23 +198,6 @@ pub(crate) fn insert_file(
             params![block_id, block.name],
         )?;
     }
-
-    let mut insert_relation=tx.prepare_cached("INSERT INTO relations(file, name, kind, start_line, end_line, start_column, end_column, start_byte, end_byte)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
-    for relation in relations {
-        insert_relation.execute(params![
-            relation.file,
-            relation.name,
-            relation.kind.as_str(),
-            relation.start_line as i64,
-            relation.end_line as i64,
-            relation.start_column as i64,
-            relation.end_column as i64,
-            relation.start_byte as i64,
-            relation.end_byte as i64,
-        ])?;
-    }
-    drop(insert_relation);
 
     tx.commit()?;
     Ok(())
