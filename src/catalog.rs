@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 8 indexes symbol and filename context separately from content.
-pub const SCHEMA_VERSION: i64 = 8;
+/// Version 9 keeps JS/TS export prefixes with their declarations.
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

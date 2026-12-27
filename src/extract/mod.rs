@@ -95,8 +95,14 @@ impl Extractor {
         let mut blocks = Vec::new();
         let (mut covered, mut covered_line) = (0, 0);
         for (i, &(node, capture_name)) in captures.iter().enumerate() {
-            let start = node.start_byte();
-            let start_line = node.start_position().row;
+            // JS/TS grammars wrap exported declarations. Keep the prefix
+            // with the symbol instead of indexing "export" as a passage.
+            let declaration = node
+                .parent()
+                .filter(|parent| parent.kind() == "export_statement")
+                .unwrap_or(node);
+            let start = declaration.start_byte();
+            let start_line = declaration.start_position().row;
             if start > covered {
                 text::append_gap(&mut blocks, rel_path, content, covered..start, covered_line);
             }
@@ -290,6 +296,29 @@ mod tests {
                 assert_eq!(arrow.content, expected);
             }
         }
+    }
+
+    #[test]
+    fn export_prefixes_stay_with_their_declarations() {
+        let source = "/** Show a fallback. */\nexport function show() {}\nexport default\nclass View { render() {} }";
+        let mut extractor = Extractor::new();
+        for file in ["view.js", "view.ts", "view.tsx"] {
+            let blocks = extractor.extract(file, source).unwrap();
+            assert_eq!(blocks.len(), 4);
+            assert_eq!(blocks[0].content, "/** Show a fallback. */");
+            assert_eq!(blocks[0].end_line, 0);
+            assert_eq!(blocks[1].name, "show");
+            assert_eq!(blocks[1].content, "export function show() {}");
+            assert_eq!(blocks[2].name, "View");
+            assert_eq!(blocks[2].content, "export default\nclass View {");
+            assert_eq!((blocks[2].start_line, blocks[2].end_line), (2, 3));
+            assert_eq!(blocks[3].name, "render");
+        }
+        let source = "export interface Settings { label: string }";
+        let blocks = extractor.extract("settings.ts", source).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].name, "Settings");
+        assert_eq!(blocks[0].content, source);
     }
 
     #[test]
