@@ -41,16 +41,25 @@ impl Focus {
             seen |= mask;
             masks.push(mask);
         }
-        // Prefer distinct words, then settings over repeated labels.
+        // Count corroboration once per term, so a repeated label can't
+        // outweigh several distinct matches. For otherwise equal centers,
+        // prefer rare terms and leave room after the first matching line.
         let width = limit.min(5);
-        let mut best = (0, 0, 0);
+        let mut best = (0, 0, 0, 0, 0);
         let mut start = 0;
         for (i, window) in masks.windows(width).enumerate() {
-            let matched = window.iter().fold(0, |a, b| a | b);
+            let mut matched = 0u64;
+            let mut supported = 0u64;
+            for &mask in window {
+                supported |= matched & mask;
+                matched |= mask;
+            }
             let score = (
                 matched.count_ones(),
-                (matched & !repeated).count_ones(),
+                supported.count_ones(),
                 window[width / 2].count_ones(),
+                (matched & !repeated).count_ones(),
+                window[0].count_ones(),
             );
             if score > best {
                 best = score;
@@ -58,5 +67,32 @@ impl Focus {
             }
         }
         start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Focus;
+
+    #[test]
+    fn preview_keeps_the_check_and_its_consequence_together() {
+        let lines = [
+            "fn valid(input: &str) -> bool {",
+            "    // Some inputs are empty.",
+            "    if input.is_empty() {",
+            "        return true;",
+            "    }",
+            "",
+            "    // Reject expired tokens.",
+            "    if token.is_expired() {",
+            "        return false;",
+            "    }",
+            "}",
+        ];
+        let focus = Focus::new("why are some tokens invalid");
+        assert_eq!(focus.preview_start(&lines, 3), 6);
+        // An exact phrase still wins over a denser neighborhood.
+        let literal = Focus::new("some inputs");
+        assert_eq!(literal.preview_start(&lines, 3), 0);
     }
 }
