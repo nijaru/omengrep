@@ -1,0 +1,16 @@
+#!/bin/sh
+# Run the local experiment with a separate index, even when OG_CACHE_DIR is set.
+set -eu
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+export OG_CACHE_DIR="${DENSE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/omengrep-dense}"
+hub=${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}
+export DENSE_DIR="${DENSE_DIR:-$hub/models--f4roukb--denserepr-code-48M-EN-v1.2-matryoshka/snapshots/1b571a8d5e957760bf881eba3958a02782da0ca8}"
+if [ -z "${ORT_DYLIB_PATH:-}" ]; then
+    for lib in "$repo"/target/dense-runtime/onnxruntime/capi/libonnxruntime.*; do
+        if [ -f "$lib" ]; then
+            export ORT_DYLIB_PATH="$lib"
+            break
+        fi
+    done
+fi
+exec "$repo/target/release/og-dense" "$@"

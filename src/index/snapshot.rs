@@ -117,6 +117,14 @@ impl Index {
         })
     }
 
+    /// Query a generation built with a caller-provided embedder. Never fall
+    /// back to the default encoder for an incompatible vector space.
+    pub fn with_embedder(mut self, model: Box<dyn Embedder>) -> Result<Self> {
+        anyhow::ensure!(self.model_matches(model.as_ref()), "index model mismatch");
+        self.models = QueryModels::from_model(model);
+        Ok(self)
+    }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -251,15 +259,16 @@ mod tests {
         std::fs::write(root.join("a.txt"), "north")?;
         std::fs::write(root.join("b.txt"), "south")?;
         crate::index::build(root, &Asymmetric, true)?;
-        let index =
-            Index::open(root)?.with_models(Some(&QueryModels::from_model(Box::new(Asymmetric))));
+        let wrong = Box::new(crate::model::DeterministicEmbedder::default());
+        assert!(Index::open(root)?.with_embedder(wrong).is_err());
+        let index = Index::open(root)?.with_embedder(Box::new(Asymmetric))?;
         let south: i64 =
             index
                 .conn
                 .query_row("SELECT id FROM blocks WHERE file='b.txt'", [], |r| r.get(0))?;
-        let hits = index.rank_vectors(VectorQuery::Text("south"), 2, |_| true)?;
+        let hits = crate::retrieve::semantic(&index, "south", 2)?;
         assert_eq!(hits.len(), 1);
-        assert_ne!(hits[0].0, south);
+        assert_eq!(hits[0].file, "a.txt");
         let hits = index.rank_vectors(VectorQuery::Block(south), 2, |_| true)?;
         assert_eq!(hits, [(south, 1.0)]);
         drop(index);

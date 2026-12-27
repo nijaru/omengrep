@@ -52,6 +52,15 @@ fn fts_quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
+/// Retrieve the vector channel alone, in descending cosine order.
+pub fn semantic(index: &Index, query: &str, k: usize) -> Result<Vec<SearchResult>> {
+    if k == 0 || query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let ranked = index.rank_vectors(VectorQuery::Text(query), k, |_| true)?;
+    hydrate(index.catalog(), ranked)
+}
+
 /// Hybrid search over the published generation.
 pub fn search(
     index: &Index,

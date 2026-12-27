@@ -54,11 +54,14 @@ impl QueryModels {
     }
 
     pub(crate) fn pinned(&self, id: &str, dims: usize) -> Result<&dyn Embedder> {
-        let model: &dyn Embedder = if id == DeterministicEmbedder::ID {
+        let model: &dyn Embedder = if let Some(model) = self.default.get().filter(|m| m.id() == id)
+        {
+            model.as_ref()
+        } else if id == DeterministicEmbedder::ID {
             &self.deterministic
         } else {
             anyhow::ensure!(
-                self.default.get().is_some() || id.starts_with(potion::DEFAULT_REPO),
+                id.starts_with(potion::DEFAULT_REPO),
                 "unknown model id: {id}"
             );
             self.load()?
@@ -70,7 +73,6 @@ impl QueryModels {
         Ok(model)
     }
 
-    #[cfg(test)]
     pub(crate) fn from_model(model: Box<dyn Embedder>) -> Self {
         Self {
             default: Arc::new(OnceLock::from(model)),
