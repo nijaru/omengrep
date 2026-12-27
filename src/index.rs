@@ -380,7 +380,7 @@ fn publish(
     if base.is_none() {
         catalog::init_schema(&conn)?;
     }
-    let mut vectors = if let Some(base) = base.filter(|idx| idx.manifest().dims != 0) {
+    let mut vectors = if let Some(base) = base.as_ref().filter(|idx| idx.manifest().dims != 0) {
         std::fs::copy(base.generation_dir().join(VECTORS_FILE), &vectors_path)?;
         Some(VectorWriter::open_existing(&vectors_path, dims)?)
     } else if dims != 0 {
@@ -396,6 +396,7 @@ fn publish(
         }
         store_files(
             &conn,
+            base.as_ref(),
             vectors.as_mut(),
             std::mem::take(&mut changes.changed),
         )?;
@@ -403,6 +404,7 @@ fn publish(
             break;
         }
     }
+    drop(base);
     if let (Some(model), Some(vectors)) = (embedder, vectors.as_mut()) {
         embed_pending(&conn, vectors, model)?;
     }
@@ -611,6 +613,7 @@ fn current_generation(og_dir: &Path) -> Result<Option<String>> {
 
 fn store_files(
     conn: &rusqlite::Connection,
+    base: Option<&Index>,
     mut vectors: Option<&mut VectorWriter>,
     files: Vec<scan::SourceFile>,
 ) -> Result<()> {
@@ -627,7 +630,21 @@ fn store_files(
     for result in parsed {
         let (path, fingerprint, hash, blocks) = result?;
         remove_file(conn, vectors.as_deref_mut(), &path)?;
-        catalog::insert_file(conn, &path, fingerprint, &hash, &blocks)?;
+        let previous = base
+            .map(|idx| idx.file_vectors(&path))
+            .transpose()?
+            .unwrap_or_default();
+        catalog::insert_file(conn, &path, fingerprint, &hash, &blocks, |block, id| {
+            if !previous.is_empty()
+                && let Some(bytes) =
+                    previous.get(&block_text(&block.block_type, &block.name, &block.content))
+                && let Some(writer) = vectors.as_deref_mut()
+            {
+                writer.write_encoded(id, bytes)?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
     }
     Ok(())
 }

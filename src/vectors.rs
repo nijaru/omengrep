@@ -67,14 +67,18 @@ impl VectorStore {
             [i * self.row_bytes..(i + 1) * self.row_bytes]
     }
 
-    /// Similarity uses the same representation as the indexed documents.
-    pub(crate) fn embedding(&self, id: i64) -> Result<Vec<f32>> {
+    pub(crate) fn encoded_row(&self, id: i64) -> Result<&[u8]> {
         anyhow::ensure!(
             id > 0 && id as usize <= self.len(),
             "missing vector for block {id}"
         );
+        Ok(self.row(id as usize - 1))
+    }
+
+    /// Similarity uses the same representation as the indexed documents.
+    pub(crate) fn embedding(&self, id: i64) -> Result<Vec<f32>> {
         Ok(self
-            .row(id as usize - 1)
+            .encoded_row(id)?
             .as_chunks::<2>()
             .0
             .iter()
@@ -184,9 +188,19 @@ impl VectorWriter {
             vec.len(),
             self.dims
         );
+        let mut bytes = Vec::with_capacity(self.row_bytes());
+        for &v in vec {
+            bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        }
+        self.write_encoded(rowid, &bytes)
+    }
+
+    pub(crate) fn write_encoded(&mut self, rowid: i64, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(bytes.len() == self.row_bytes(), "vector row size mismatch");
         anyhow::ensure!(rowid >= 1, "rowid must be >= 1, got {rowid}");
         self.seek_row(rowid)?;
-        self.write_row_bytes(vec)?;
+        self.file.write_all(bytes)?;
         if rowid > self.max_row {
             self.max_row = rowid;
         }
@@ -195,10 +209,10 @@ impl VectorWriter {
 
     /// Zero the rows of deleted blocks (holes stay unreachable via floor).
     pub fn zero_rows(&mut self, rowids: &[i64]) -> Result<()> {
-        let zeros = vec![0.0f32; self.dims];
+        let zeros = vec![0; self.row_bytes()];
         for id in rowids {
             if *id >= 1 && *id <= self.max_row {
-                self.write_at(*id, &zeros)?;
+                self.write_encoded(*id, &zeros)?;
             }
         }
         Ok(())
@@ -210,16 +224,6 @@ impl VectorWriter {
         self.file
             .seek(std::io::SeekFrom::Start(offset))
             .with_context(|| format!("seeking vector row {rowid}"))?;
-        Ok(())
-    }
-
-    fn write_row_bytes(&mut self, vec: &[f32]) -> Result<()> {
-        let mut bytes = Vec::with_capacity(vec.len() * FP16_BYTES);
-        for &v in vec {
-            bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
-        }
-        use std::io::Write;
-        self.file.write_all(&bytes)?;
         Ok(())
     }
 

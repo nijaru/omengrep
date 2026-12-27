@@ -49,6 +49,10 @@ fn vector_row(snapshot: &Index, name: &str) -> Vec<u8> {
             r.get(0)
         })
         .unwrap();
+    vector_at(snapshot, rowid)
+}
+
+fn vector_at(snapshot: &Index, rowid: i64) -> Vec<u8> {
     let mut vector = vec![0; snapshot.manifest().dims * 2];
     let mut file = std::fs::File::open(snapshot.generation_dir().join("vectors-000.bin")).unwrap();
     file.seek(SeekFrom::Start(
@@ -274,6 +278,62 @@ fn rebuild_only_embeds_changed_sources() {
     index::build(root, &model, true).unwrap();
     assert_eq!(*model.calls.get_mut(), 1);
     assert_ne!(index_dir_generation(root), original);
+}
+
+#[test]
+fn edited_file_reuses_ready_inputs_across_row_moves_and_duplicates() {
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
+    let file = root.join("edit.rs");
+    let mut model = CountingEmbedder::default();
+    write(&file, "fn a() {}\nfn b() {}\nfn gone() {}\n");
+    index::build(root, &model, true).unwrap();
+    let old = Index::open(root).unwrap();
+    let a = vector_row(&old, "a");
+    let b = vector_row(&old, "b");
+    assert_ne!(a, b);
+
+    // Reusing the old maximum rowids must not overwrite the source rows
+    // for later blocks. Identical inputs can share a source, not a destination.
+    write(&file, "fn b() {}\nfn a() {}\nfn a() {}\nfn added() {}\n");
+    *model.calls.get_mut() = 0;
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 1);
+    let next = Index::open(root).unwrap();
+    assert_eq!(next.manifest().pending_blocks, 0);
+    assert_eq!(vector_row(&next, "b"), b);
+    let duplicates = open_catalog(&next)
+        .prepare("SELECT id FROM blocks WHERE name = 'a'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(duplicates.len(), 2);
+    for id in duplicates {
+        assert_eq!(vector_at(&next, id), a);
+    }
+    assert_eq!(vector_row(&old, "a"), a);
+    assert_eq!(vector_row(&old, "b"), b);
+    assert_eq!(next.manifest().blocks, 4);
+
+    // A lexical refresh keeps usable vectors, but a second edit must not
+    // mistake the pending row for an encoded document.
+    write(&file, "fn a() { other(); }\nfn b() {}\n");
+    index::build_lexical(root, true, Incremental::Auto).unwrap();
+    let partial = Index::open(root).unwrap();
+    assert_eq!(partial.manifest().pending_blocks, 1);
+    assert_eq!(vector_row(&partial, "b"), b);
+    write(&file, "fn b() {}\n\nfn a() { other(); }\n");
+    *model.calls.get_mut() = 0;
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 1);
+    let ready = Index::open(root).unwrap();
+    assert_eq!(vector_row(&ready, "b"), b);
+    assert_eq!(
+        vector_row(&ready, "a"),
+        expected_fp16(&model, "function a\nfn a() { other(); }")
+    );
 }
 
 #[test]

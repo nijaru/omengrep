@@ -158,6 +158,7 @@ pub(crate) fn insert_file(
     fingerprint: Fingerprint,
     hash: &str,
     blocks: &[Block],
+    mut restore_vector: impl FnMut(&Block, i64) -> Result<bool>,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute(
@@ -198,6 +199,10 @@ pub(crate) fn insert_file(
             ],
         )?;
         let block_id = tx.last_insert_rowid();
+        if restore_vector(block, block_id)? {
+            tx.prepare_cached("UPDATE blocks SET vector_pending = 0 WHERE id = ?1")?
+                .execute([block_id])?;
+        }
 
         // FTS rowid = block rowid: deletes are O(log n) keyed lookups.
         tx.execute(

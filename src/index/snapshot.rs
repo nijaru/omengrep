@@ -1,6 +1,7 @@
 //! Opened generations are immutable. Keep the catalog, manifest, and vector
 //! store together; callers can search the snapshot but cannot replace its parts.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -131,6 +132,27 @@ impl Index {
 
     pub(crate) fn catalog(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Match by the encoder's input, not source position. Borrow the immutable
+    /// generation's bytes so staging can reuse rowids in any order.
+    pub(super) fn file_vectors(&self, path: &str) -> Result<HashMap<String, &[u8]>> {
+        let mut by_text = HashMap::new();
+        if let Some(store) = &self.vectors {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, block_type, name, content FROM blocks WHERE file = ?1 AND vector_pending = 0",
+            )?;
+            let mut rows = stmt.query([path])?;
+            while let Some(row) = rows.next()? {
+                let text = crate::types::block_text(
+                    row.get_ref(1)?.as_str()?,
+                    row.get_ref(2)?.as_str()?,
+                    row.get_ref(3)?.as_str()?,
+                );
+                by_text.insert(text, store.encoded_row(row.get(0)?)?);
+            }
+        }
+        Ok(by_text)
     }
 
     pub(super) fn accepts_model(&self, model: &dyn Embedder) -> bool {
