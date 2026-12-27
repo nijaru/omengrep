@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::index::Index;
+use crate::index::{Index, VectorQuery};
 use crate::scope::Scope;
 use crate::search::Filters;
 use crate::types::{BlockRef, SearchResult};
@@ -27,51 +27,24 @@ const RRF_K: f32 = 60.0;
 /// Channel rankings: (block_id, raw score) in rank order.
 type Channel = Vec<(i64, f32)>;
 
-/// Fuse ranked channels with RRF. For natural-language search, keep
-/// cosine scores separate so lexical boosts don't amplify them. Select
-/// candidates by the sum, but return both components for reranking.
-fn shortlist(
-    channels: &[(f32, Channel)],
-    cosines: &[(i64, f32)],
-    k: usize,
-) -> (Channel, HashMap<i64, f32>) {
-    let mut scores = HashMap::<i64, (f32, f32)>::new();
-    for (weight, ranking) in channels {
-        for (i, &(id, _)) in ranking.iter().enumerate() {
-            scores.entry(id).or_default().0 += weight / (RRF_K + i as f32 + 1.0);
+/// Reciprocal rank fusion keeps unrelated score scales out of the merge.
+fn fuse(channels: &[Channel], k: usize) -> Channel {
+    let mut scores = HashMap::<i64, f32>::new();
+    for channel in channels {
+        for (i, &(id, _)) in channel.iter().enumerate() {
+            *scores.entry(id).or_default() += 1.0 / (RRF_K + i as f32 + 1.0);
         }
     }
-    if let Some(&(_, best)) = cosines.first() {
-        // Vector scans are descending and have a positive similarity floor.
-        // Give the best match the same weight as a first-place BM25
-        // result with full term coverage (2x). A term-confirmed
-        // near miss keeps its discount instead of getting a full vote.
-        let scale = 2.0 / ((RRF_K + 1.0) * best.max(crate::vectors::SIMILARITY_FLOOR));
-        for &(id, cosine) in cosines {
-            scores.entry(id).or_default().1 = cosine * scale;
-        }
-    }
-    let mut ranked: Vec<_> = scores.into_iter().collect();
-    let total = |(_, (rank, cosine)): &(i64, (f32, f32))| rank + cosine;
-    ranked.sort_unstable_by(|a, b| total(b).total_cmp(&total(a)).then(a.0.cmp(&b.0)));
+    let mut ranked: Channel = scores.into_iter().collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     ranked.truncate(k);
-    let mut semantic = HashMap::new();
-    let hits = ranked
-        .into_iter()
-        .map(|(id, (score, cosine))| {
-            if cosine > 0.0 {
-                semantic.insert(id, cosine);
-            }
-            (id, score)
-        })
-        .collect();
-    (hits, semantic)
+    ranked
 }
 
 /// How many candidates each channel fetches before fusion (fusion needs
 /// deeper pools than the final k to be meaningful).
 fn fetch_k(k: usize) -> usize {
-    k.saturating_mul(10).clamp(50, i64::MAX as usize)
+    k.saturating_mul(10).clamp(100, i64::MAX as usize)
 }
 
 /// Escape a term for an FTS5 MATCH string literal (double-quote wrapping).
@@ -113,7 +86,7 @@ pub(crate) fn search_with_signal(
         return Ok((Vec::new(), false));
     }
     let conn = index.catalog();
-    let pool = fetch_k(k).max(100);
+    let pool = fetch_k(k);
     let eligible = Candidates::new(conn, filters, scope, None)?;
     if eligible.is_empty() {
         return Ok((Vec::new(), false));
@@ -122,76 +95,38 @@ pub(crate) fn search_with_signal(
     if definitions.len() == k {
         return Ok((hydrate(conn, definitions)?, true));
     }
-    let mut terms = crate::synonyms::QueryTerms::new(query);
-    terms.expand_forms(conn)?;
-    // A compound symbol can match every concept but fall outside the
-    // first page of RRF results when it uses different vocabulary.
-    let depth = k.max(if terms.is_task() { 64 } else { 32 });
-    let bm25_hits = bm25_search(conn, &terms.text, pool, &eligible)?;
-    let trigram_hits = trigram_search(conn, &terms.semantic, pool, &eligible)?;
-    let vector_hits = if with_semantic {
-        index.rank_vectors(&terms.semantic, pool, terms.is_task(), |id| {
-            eligible.contains(id)
-        })?
-    } else {
-        Vec::new()
-    };
-
-    // Give adjacent terms an independent vote. A rare phrase can be
-    // buried beneath documents repeating its individual words. Use only
-    // original neighbors, never pairs manufactured by query expansion.
-    let mut channels = vec![(1.0, bm25_hits), (0.7, trigram_hits)];
-    if let Some(code) = &terms.http_status {
-        // A complete reason phrase or a code with HTTP context is stronger
-        // evidence than isolated words. A batch size of 500 is not an error.
-        let expr = format!(
-            r#"{} OR ({} AND ("status" OR "http" OR "response"))"#,
-            fts_quote(query),
-            fts_quote(code)
-        );
-        // Match the combined weight of a keyword and a top vector hit.
-        channels.push((3.0, fts_search(conn, "block_fts", &expr, pool, &eligible)?));
-    } else if terms.is_task() || !terms.compounds.is_empty() {
-        let words: Vec<_> = query
-            .split_whitespace()
-            .take(24)
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
-            .collect();
-        let pairs = words
-            .windows(2)
-            .filter(|pair| {
-                pair.iter()
-                    .all(|word| word.len() >= 4 && !crate::synonyms::is_filler(word))
-            })
-            .map(|pair| fts_quote(&pair.join(" ")))
-            .chain(terms.compounds.iter().map(|phrase| fts_quote(phrase)))
-            .collect::<Vec<_>>();
-        if !pairs.is_empty() {
-            let phrases = fts_search(conn, "block_fts", &pairs.join(" OR "), pool, &eligible)?;
-            channels.push((0.8, phrases));
+    let keywords = crate::tokenize::query_terms(query);
+    let mut phrases: Vec<_> = keywords.iter().map(|t| fts_quote(t)).collect();
+    // Adjacent terms earn BM25 evidence in the same index, not a separate vote.
+    phrases.extend(keywords.windows(2).map(|pair| fts_quote(&pair.join(" "))));
+    // Search both spellings of word pairs without a compound dictionary.
+    let words: Vec<_> = query.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair
+            .iter()
+            .all(|w| w.len() >= 2 && w.chars().all(char::is_alphabetic))
+        {
+            phrases.push(fts_quote(&pair.concat()));
         }
     }
-    let lexical_ids: HashSet<_> = channels
-        .iter()
-        .flat_map(|(_, hits)| hits.iter().map(|&(id, _)| id))
-        .collect();
+    phrases.sort_unstable();
+    phrases.dedup();
+    let mut channels = vec![
+        bm25_search(conn, &phrases, pool, &eligible)?,
+        trigram_search(conn, query, pool, &eligible)?,
+    ];
+    let lexical_ids: HashSet<_> = channels.iter().flatten().map(|&(id, _)| id).collect();
     let lexical_matched = !definitions.is_empty() || !lexical_ids.is_empty();
-    let cosines = if terms.is_task() {
-        vector_hits
-    } else {
-        channels.push((1.0, vector_hits));
-        Vec::new()
-    };
-    let (mut fused, semantic) = shortlist(&channels, &cosines, depth);
-    if !definitions.is_empty() {
-        let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
-        fused.retain(|(id, _)| !exact_ids.contains(id));
+    if with_semantic {
+        channels
+            .push(index.rank_vectors(VectorQuery::Text(query), pool, |id| eligible.contains(id))?);
     }
-
-    let mut discovered = hydrate(conn, fused)?;
-    crate::boost::boost_results(&mut discovered, &terms, &semantic);
+    let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
+    let mut fused = fuse(&channels, k);
+    fused.retain(|(id, _)| !exact_ids.contains(id));
     let remaining = k - definitions.len();
-    discovered.truncate(remaining);
+    fused.truncate(remaining);
+    let mut discovered = hydrate(conn, fused)?;
     comments::pair_documentation(conn, &mut discovered, remaining, &eligible, &lexical_ids)?;
     let mut results = hydrate(conn, definitions)?;
     results.extend(discovered);
@@ -225,8 +160,8 @@ pub(crate) fn similar_filtered(
     scope: &Scope<'_>,
 ) -> Result<Vec<SearchResult>> {
     let conn = index.catalog();
-    let (block_id, ref_name, ref_content) = resolve_reference(conn, file, reference)?
-        .with_context(|| match reference {
+    let (block_id, name, ref_content) =
+        resolve_reference(conn, file, reference)?.with_context(|| match reference {
             BlockRef::Name(name) => format!("no indexed block named {name:?} in {file}"),
             BlockRef::Line(line) => format!("no indexed block at {file}:{line}"),
         })?;
@@ -239,21 +174,41 @@ pub(crate) fn similar_filtered(
         return Ok(Vec::new());
     }
     let vector_hits = if with_semantic {
-        index.rank_vectors(&ref_content, pool, false, |id| eligible.contains(id))?
+        index.rank_vectors(VectorQuery::Block(block_id), pool, |id| {
+            eligible.contains(id)
+        })?
     } else {
         Vec::new()
     };
-    let ref_terms = crate::tokenize::similarity_terms(&ref_content).join(" ");
+    // Choose shared, discriminating terms from this corpus, rather than
+    // maintaining lists of programming keywords for each language.
+    // A two-block index has no third document to distinguish boilerplate.
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.og_words USING fts5vocab(main, block_fts, row)",
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT term FROM temp.og_words WHERE term IN (SELECT value FROM json_each(?1))
+         AND doc > 1 AND doc < (SELECT max(3, count(*)) FROM blocks)
+         ORDER BY doc, term LIMIT 64",
+    )?;
+    let terms = crate::tokenize::extract_terms(&ref_content);
+    let mut ref_terms = stmt
+        .query_map([serde_json::to_string(&terms)?], |r| {
+            Ok(fts_quote(r.get_ref(0)?.as_str()?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Even if it occurs in every file, the referenced symbol itself
+    // is direct evidence (including a call in another language).
+    ref_terms.extend(
+        crate::tokenize::extract_terms(&name)
+            .first()
+            .map(|term| fts_quote(term)),
+    );
+    ref_terms.sort_unstable();
+    ref_terms.dedup();
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
-    let (fused, semantic) = shortlist(&[(1.0, vector_hits), (0.5, bm25_hits)], &[], k);
-    let mut results = hydrate(conn, fused)?;
-    crate::boost::boost_results(
-        &mut results,
-        &crate::synonyms::QueryTerms::new(&ref_name),
-        &semantic,
-    );
-    Ok(results)
+    hydrate(conn, fuse(&[vector_hits, bm25_hits], k))
 }
 
 /// One eligibility set for all channels. The common all-files query
@@ -348,10 +303,10 @@ fn exact_definitions(
         "block_fts"
     };
     let sql = format!(
-        "SELECT b.id, b.file FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
+        "SELECT b.id FROM {table} JOIN blocks AS b ON b.id = {table}.rowid
          WHERE {table} MATCH ?1 {} AND b.name = ?2
            AND b.block_type IN ('function', 'class', 'method')
-         ORDER BY b.file, b.start_line, b.id",
+         ORDER BY {table}.support, b.file, b.start_line, b.id",
         eligible.fts_bounds(table)
     );
     // Keep the exact tier intact, but do not let an alphabetically
@@ -359,40 +314,32 @@ fn exact_definitions(
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params![fts_quote(name), name])?;
     let mut definitions = Vec::new();
-    let mut supporting = Vec::new();
     while definitions.len() < k
         && let Some(row) = rows.next()?
     {
         let id = row.get(0)?;
-        if !eligible.contains(id) {
-            continue;
-        }
-        let file: String = row.get(1)?;
-        if crate::boost::support_weight(&file) < 1.0 {
-            if supporting.len() < k {
-                supporting.push((id, 1.0));
-            }
-        } else {
+        if eligible.contains(id) {
             definitions.push((id, 1.0));
         }
     }
-    definitions.extend(supporting.into_iter().take(k - definitions.len()));
     Ok(definitions)
 }
 
 /// BM25 over identifier-split terms, OR-matched so partial matches rank.
-fn bm25_search(conn: &Connection, terms: &str, k: usize, eligible: &Candidates) -> Result<Channel> {
-    let split: Vec<&str> = terms.split_whitespace().collect();
-    if split.is_empty() {
+fn bm25_search(
+    conn: &Connection,
+    phrases: &[String],
+    k: usize,
+    eligible: &Candidates,
+) -> Result<Channel> {
+    if phrases.is_empty() {
         return Ok(Vec::new());
     }
-    let match_expr = split
-        .iter()
-        .map(|t| fts_quote(t))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-
-    fts_search(conn, "block_fts", &match_expr, k, eligible)
+    let expr = phrases.join(" OR ");
+    // File context can distinguish otherwise identical methods, but
+    // matching only a filename should not return every block in it.
+    let expr = format!("{{terms symbol}} : ({expr}) AND ({expr})");
+    fts_search(conn, "block_fts", &expr, k, eligible)
 }
 
 /// Trigram substring channel over block names.
@@ -431,7 +378,7 @@ fn fts_search(
         let sql = format!(
             "SELECT rowid, bm25({table}) AS score FROM {table}
              WHERE {table} MATCH ?1 AND rowid IN (SELECT value FROM json_each(?2))
-             ORDER BY score, rowid LIMIT ?3"
+             ORDER BY score, support, rowid LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -442,7 +389,7 @@ fn fts_search(
     }
     let sql = format!(
         "SELECT rowid, bm25({table}) AS score FROM {table}
-                       WHERE {table} MATCH ?1 {} ORDER BY score, rowid LIMIT ?2",
+                       WHERE {table} MATCH ?1 {} ORDER BY score, support, rowid LIMIT ?2",
         eligible.fts_bounds(table)
     );
     let limit = if eligible.unrestricted() {
@@ -496,7 +443,7 @@ fn hydrate(conn: &rusqlite::Connection, ranked: Vec<(i64, f32)>) -> Result<Vec<S
 
 // --- similar-search helpers ---
 
-/// Resolve a reference to (block_id, name, content).
+/// Resolve a reference to (block_id, indexed name, content).
 fn resolve_reference(
     conn: &rusqlite::Connection,
     file: &str,
@@ -575,8 +522,8 @@ mod tests {
     fn narrow_fts_search_keeps_corpus_scores_and_filters_before_limit() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "CREATE VIRTUAL TABLE terms USING fts5(text);
-             INSERT INTO terms VALUES ('needle needle needle'), ('needle'),
+            "CREATE VIRTUAL TABLE terms USING fts5(text, support UNINDEXED);
+             INSERT INTO terms(text) VALUES ('needle needle needle'), ('needle'),
                                       ('needle'), ('unrelated');",
         )?;
         let all = fts_search(
@@ -625,62 +572,16 @@ mod tests {
     }
 
     #[test]
-    fn partial_word_overlap_does_not_override_the_best_semantic_match() {
-        let (ranked, semantic) = shortlist(&[(1.0, vec![(1, 1.0)])], &[(2, 0.6), (3, 0.3)], 3);
-        let mut hits: Vec<_> = ranked
-            .into_iter()
-            .map(|(id, score)| {
-                let (kind, content) = match id {
-                    1 => ("class", "orders = relationship(back_populates='user')"),
-                    2 => ("text", "Unused merchandise qualifies for a full refund."),
-                    _ => ("function", "fn unrelated() {}"),
-                };
-                SearchResult {
-                    block_id: id,
-                    file: "example".into(),
-                    block_type: kind.into(),
-                    name: "example".into(),
-                    line: 1,
-                    end_line: 1,
-                    content: Some(content.into()),
-                    score,
-                }
-            })
-            .collect();
-        crate::boost::boost_results(
-            &mut hits,
-            &crate::synonyms::QueryTerms::new("money back guarantee"),
-            &semantic,
-        );
-        assert_eq!(
-            hits.iter().map(|r| r.block_id).collect::<Vec<_>>(),
-            [2, 1, 3]
-        );
-        assert_eq!(hits[0].score, 2.0 * hits[2].score);
-    }
-
-    #[test]
-    fn a_confirmed_near_miss_does_not_get_a_full_semantic_vote() {
-        let (_, scores) = shortlist(&[], &[(1, 0.27)], 1);
-        let (_, full) = shortlist(&[], &[(1, 0.45)], 1);
-        assert!(scores[&1] > 0.0 && scores[&1] < full[&1]);
-    }
-
-    #[test]
-    fn shortlist_combines_signals_before_limiting() {
-        let keyword = vec![(1, 0.9), (2, 0.8)];
-        let (hits, semantic) = shortlist(&[(1.0, keyword)], &[(3, 0.8), (2, 0.7)], 1);
-        assert_eq!(hits[0].0, 2);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].1, 1.0 / (RRF_K + 2.0));
-        assert!(semantic[&2] > 0.0);
+    fn fusion_combines_signals_before_limiting() {
+        let hits = fuse(&[vec![(1, 0.9), (2, 0.8)], vec![(3, 0.8), (2, 0.7)]], 1);
+        assert_eq!(hits, [(2, 2.0 / (RRF_K + 2.0))]);
     }
 
     #[test]
     fn rrf_basic_ordering() {
         let bm25: Channel = vec![(1, 1.0), (2, 0.9), (3, 0.8)];
         let vec_: Channel = vec![(2, 0.99), (4, 0.5), (1, 0.4)];
-        let (fused, _) = shortlist(&[(1.0, bm25), (1.0, vec_)], &[], 10);
+        let fused = fuse(&[bm25, vec_], 10);
         // Block 2 appears high in both channels -> tops RRF.
         assert_eq!(fused[0].0, 2);
         // All four blocks represented.
@@ -688,24 +589,15 @@ mod tests {
     }
 
     #[test]
-    fn rrf_respects_weights() {
-        let a: Channel = vec![(1, 1.0)];
-        let b: Channel = vec![(2, 1.0)];
-        // Weight 2 channel dominates for rank-1 blocks.
-        let (fused, _) = shortlist(&[(1.0, a), (2.0, b)], &[], 10);
-        assert_eq!(fused[0].0, 2);
-    }
-
-    #[test]
     fn rrf_truncates_to_k() {
         let a: Channel = (1..=100).map(|i| (i, 1.0)).collect();
-        let (fused, _) = shortlist(&[(1.0, a)], &[], 5);
+        let fused = fuse(&[a], 5);
         assert_eq!(fused.len(), 5);
     }
 
     #[test]
     fn rrf_empty_channels() {
-        let (fused, _) = shortlist(&[], &[], 10);
+        let fused = fuse(&[], 10);
         assert!(fused.is_empty());
     }
 }

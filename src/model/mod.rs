@@ -20,8 +20,20 @@ pub trait Embedder: Send + Sync {
     /// Vector dimensionality.
     fn dims(&self) -> usize;
 
-    /// Embed a batch of texts. Output len must equal input len.
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+    /// Encode source blocks in order, one unit vector per input.
+    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// Asymmetric encoders can apply their query prompt and pooling here.
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        let [vector] = self
+            .embed_documents(&[query])?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("model returned the wrong number of query embeddings"))?;
+        Ok(vector)
+    }
+
+    /// Minimum relevant cosine in this model's vector space.
+    fn similarity_floor(&self) -> f32;
 }
 
 /// One lazy weight table per search invocation, shared across snapshots.
@@ -103,7 +115,11 @@ impl Embedder for DeterministicEmbedder {
         self.dims
     }
 
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    fn similarity_floor(&self) -> f32 {
+        0.30
+    }
+
+    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         Ok(texts
             .iter()
             .map(|text| embed_deterministic(text, self.dims))
@@ -182,7 +198,7 @@ mod tests {
         let e = DeterministicEmbedder::default();
         assert_eq!(e.id(), "deterministic-v1");
         assert_eq!(e.dims(), 256);
-        let out = e.embed(&["x", "y"]).unwrap();
+        let out = e.embed_documents(&["x", "y"]).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].len(), 256);
     }

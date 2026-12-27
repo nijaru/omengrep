@@ -112,12 +112,12 @@ Dimensions:    256
 Tree-sitter finds functions, classes, and other definitions. Passages cover text outside those definitions, including comments and declarations. When enabled, the vector channel is built from the same blocks as keyword search:
 
 1. **Embeddings** — static Model2Vec vectors ([potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), 256-d), stored as fp16 rows in a memory-mapped sidecar and searched with an exact parallel scan.
-2. **BM25** — keyword search over identifier-split terms (SQLite FTS5), OR-matched so partial terms rank instead of filtering to zero. For multiword queries, `og` recognizes common compounds (`sign out` can find `logout`) and looks for English word forms in the index (for example, `execute` and `executable`). Common question words such as `how` and `do` don’t count as keyword matches on their own when the query has more specific terms. This works with `--no-semantic` and requires no index rebuild.
-3. **Trigram** — substring identifier matching (FTS5 trigram index over block names).
+2. **BM25** — SQLite FTS5 searches the source and symbol name. It splits identifiers, matches English word forms, and looks for adjacent words together and separately. Filename matches help rank blocks but aren't enough on their own. Common question words drop out of keyword search when more specific words remain.
+3. **Trigram** — substring matching over block names.
 
-A bare query that matches a function, method, or class name exactly (including case) returns that definition ahead of partial matches. Identifier and similarity searches combine channel ranks directly.
+A bare query that matches a function, method, or class name exactly (including case) returns that definition first. Other results combine channel ranks with reciprocal rank fusion. The embedding model sees the original query, not a list of guessed synonyms. `--no-semantic` uses only the two lexical channels.
 
-For multiword searches, `og` combines keyword rankings with reciprocal rank fusion and adds semantic similarity separately. If no vector clears the usual threshold, `og` checks the nearest borderline match. Two different query words must each match a different source word by embedding similarity.
+`og similar` uses the reference block's stored vector and shared keywords. It excludes the reference itself.
 
 Everything runs locally on CPU; no server, no daemon.
 

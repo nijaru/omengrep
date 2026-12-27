@@ -16,6 +16,7 @@
 mod cache;
 pub(crate) mod oneshot;
 mod snapshot;
+pub(crate) use snapshot::VectorQuery;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -672,7 +673,7 @@ fn embed_pending(
                 break;
             }
             let input: Vec<_> = texts.iter().map(String::as_str).collect();
-            let embeddings = model.embed(&input)?;
+            let embeddings = model.embed_documents(&input)?;
             anyhow::ensure!(
                 ids.len() == embeddings.len(),
                 "model returned the wrong number of embeddings"

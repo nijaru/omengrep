@@ -22,7 +22,7 @@ pub struct Block {
     pub content: String,
 }
 
-/// Keep the lexical and vector channels on the same block text.
+/// Document representation shared by full builds and incremental backfills.
 pub(crate) fn block_text(kind: &str, name: &str, content: &str) -> String {
     format!("{kind} {name}\n{content}")
 }

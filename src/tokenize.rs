@@ -39,100 +39,6 @@ fn split_word(word: &str) -> Vec<String> {
     if parts.len() > 1 { parts } else { Vec::new() }
 }
 
-/// Language keywords that add noise to BM25 without discriminative value.
-const KEYWORD_STOP_LIST: &[&str] = &[
-    "pub",
-    "fn",
-    "let",
-    "mut",
-    "const",
-    "use",
-    "mod",
-    "impl",
-    "self",
-    "crate",
-    "super",
-    "struct",
-    "enum",
-    "trait",
-    "type",
-    "where",
-    "async",
-    "await",
-    "move",
-    "ref",
-    "return",
-    "match",
-    "loop",
-    "while",
-    "for",
-    "break",
-    "continue",
-    "unsafe",
-    "static",
-    "extern",
-    "dyn",
-    "true",
-    "false",
-    "def",
-    "class",
-    "import",
-    "from",
-    "pass",
-    "none",
-    "elif",
-    "else",
-    "try",
-    "except",
-    "finally",
-    "with",
-    "yield",
-    "lambda",
-    "raise",
-    "assert",
-    "del",
-    "global",
-    "func",
-    "var",
-    "package",
-    "defer",
-    "chan",
-    "select",
-    "case",
-    "default",
-    "goto",
-    "range",
-    "void",
-    "int",
-    "char",
-    "float",
-    "double",
-    "long",
-    "short",
-    "unsigned",
-    "signed",
-    "bool",
-    "string",
-    "null",
-    "nil",
-    "this",
-    "new",
-    "delete",
-    "throw",
-    "catch",
-    "throws",
-    "extends",
-    "implements",
-    "interface",
-    "abstract",
-    "final",
-    "override",
-    "virtual",
-    "protected",
-    "private",
-    "public",
-];
-
 /// Split code identifiers for BM25 text search.
 ///
 /// Finds camelCase and snake_case identifiers in the text and appends
@@ -140,7 +46,6 @@ const KEYWORD_STOP_LIST: &[&str] = &[
 /// "get user profile" against identifiers like `getUserProfile`.
 ///
 /// The original text is preserved — split terms are appended at the end.
-/// Language keywords are filtered from split terms to reduce noise.
 pub fn split_identifiers(text: &str) -> String {
     let mut extra: Vec<String> = Vec::new();
 
@@ -149,16 +54,7 @@ pub fn split_identifiers(text: &str) -> String {
         if word.len() < 4 {
             continue;
         }
-        let word_lower = word.to_ascii_lowercase();
-        if KEYWORD_STOP_LIST.contains(&word_lower.as_str()) {
-            continue;
-        }
-        let parts = split_word(word);
-        for part in parts {
-            if !KEYWORD_STOP_LIST.contains(&part.as_str()) {
-                extra.push(part);
-            }
-        }
+        extra.extend(split_word(word));
     }
 
     if extra.is_empty() {
@@ -168,47 +64,47 @@ pub fn split_identifiers(text: &str) -> String {
     format!("{text} {}", extra.join(" "))
 }
 
-/// Distinct terms without boilerplate keywords such as `def` and `return`.
-pub(crate) fn similarity_terms(content: &str) -> Vec<String> {
-    let expanded = split_identifiers(content);
-    let mut terms: Vec<_> = expanded
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .filter(|word| !KEYWORD_STOP_LIST.contains(&word.as_str()))
-        .collect();
-    terms.sort_unstable();
-    terms.dedup();
-    terms
+/// Apply the same normalization in the catalog, queries and source
+/// previews. Keep whole identifiers alongside their components.
+fn normalize(word: String) -> String {
+    use rust_stemmers::{Algorithm, Stemmer};
+    static STEMMER: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
+    if (4..=48).contains(&word.len())
+        && word.bytes().all(|b| b.is_ascii_lowercase())
+        && let std::borrow::Cow::Owned(root) = STEMMER.stem(&word)
+    {
+        return root;
+    }
+    word
 }
 
-/// Extract lowercase terms from text, splitting camelCase and snake_case identifiers.
-///
-/// Used by boost.rs to compare query terms against block names.
-pub fn extract_terms(text: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
+fn words(text: &str) -> Vec<String> {
+    split_identifiers(text)
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
 
-    for mat in IDENT_RE.find_iter(text) {
-        let word = mat.as_str();
-        let parts = split_word(word);
-        if parts.is_empty() {
-            // No splitting needed — add as-is (lowercased)
-            terms.push(word.to_lowercase());
-        } else {
-            terms.extend(parts);
-        }
+pub(crate) fn extract_terms(text: &str) -> Vec<String> {
+    words(text).into_iter().map(normalize).collect()
+}
+
+pub(crate) fn query_terms(query: &str) -> Vec<String> {
+    let mut terms = words(query);
+    // A question word by itself isn't evidence for an unrelated query.
+    // Keep literal single terms and identifiers, including "where" and "is".
+    const STOP: &[&str] = &[
+        "a", "an", "the", "how", "which", "what", "when", "where", "why", "does", "do", "are",
+        "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by", "with", "i",
+        "my", "our", "we", "can", "could", "would", "should", "who", "there",
+    ];
+    if query.split_whitespace().nth(1).is_some()
+        && terms.iter().any(|t| !STOP.contains(&t.as_str()))
+    {
+        terms.retain(|t| !STOP.contains(&t.as_str()));
     }
-
-    // Also pick up short words that the ident regex skips
-    for word in text.split(|c: char| !c.is_alphanumeric()) {
-        if !word.is_empty() && word.len() < 3 {
-            terms.push(word.to_lowercase());
-        }
-    }
-
-    terms.sort_unstable();
-    terms.dedup();
-    terms
+    terms.into_iter().map(normalize).collect()
 }
 
 #[cfg(test)]
@@ -280,7 +176,7 @@ mod tests {
 
     #[test]
     fn extract_terms_camel() {
-        let terms = extract_terms("getUserProfile");
+        let terms = words("getUserProfile");
         assert!(terms.contains(&"get".to_string()));
         assert!(terms.contains(&"user".to_string()));
         assert!(terms.contains(&"profile".to_string()));
@@ -294,7 +190,7 @@ mod tests {
 
     #[test]
     fn extract_terms_query() {
-        let terms = extract_terms("error handling");
+        let terms = words("error handling");
         assert!(terms.contains(&"error".to_string()));
         assert!(terms.contains(&"handling".to_string()));
     }

@@ -14,17 +14,16 @@ git diff | og "migration" -
 
 ### Upgrading
 
-- Indexes now live in the user cache. Existing `.og/` directories are ignored and left untouched. Search again or run `og build` to create a schema 7 index. Use `og status` to see its location or `OG_CACHE_DIR` to choose another cache directory.
+- Indexes now live in the user cache. Existing `.og/` directories are ignored and left untouched. Search again or run `og build` to create a schema 8 index. If you used a development build with schema 7, run `og build` once to rebuild it. Use `og status` to see its location or `OG_CACHE_DIR` to choose another cache directory.
 - Removed `og outline` and `og context`. Both words now work as ordinary queries.
 - Default previews show up to three lines, with shared indentation removed and shorter paths for nearby files. Use `-C 5` for longer previews or `-C 0` for headers only. Text links point to the first line shown; JSON keeps the full block and original line range.
 
 ### Search
 
-- Search for actions such as `back up` and `stop` using related implementation names. Full HTTP error phrases such as `too many requests` also match status codes in HTTP context. Previews favor specific settings over repeated labels when matches tie.
-
+- Previews favor specific settings over repeated labels when matches tie.
 - Repeat `-g` to include or exclude paths. `--hidden` and `--no-ignore` search temporary indexes without changing the normal cache.
-- Exact definition names rank first. Multiword queries recognize related word forms and compounds like `sign out`, give adjacent terms extra weight, and reduce matches on question words alone.
-- Semantic similarity contributes independently of keyword boosts. When no block clears the usual threshold, two independent word matches can recover a borderline result.
+- Exact definition names rank first. Keyword search matches English word forms, adjacent words and split identifiers. Filename context can distinguish otherwise identical code.
+- Search combines keyword, name and vector ranks directly. Semantic search uses your original query without a synonym dictionary. `og similar` reuses the stored vector for the reference block.
 - Semantic searches load the model faster and share it across paths. Sibling paths reuse an open index, and scoped searches skip unrelated ranges of the full-text index.
 
 ### Reliability

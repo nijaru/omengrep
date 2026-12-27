@@ -29,7 +29,7 @@ fn potion_matches_reference() {
         "the quick brown fox",
     ];
 
-    let ours = embedder.embed(&texts).unwrap();
+    let ours = embedder.embed_documents(&texts).unwrap();
 
     // Read .npy: header is magic + version + header-len + dict; then f32 LE rows.
     let raw = std::fs::read(&vec_path).unwrap();

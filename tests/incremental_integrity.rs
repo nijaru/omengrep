@@ -60,7 +60,7 @@ fn vector_row(snapshot: &Index, name: &str) -> Vec<u8> {
 }
 
 fn expected_fp16(model: &dyn Embedder, source: &str) -> Vec<u8> {
-    model.embed(&[source]).unwrap()[0]
+    model.embed_documents(&[source]).unwrap()[0]
         .iter()
         .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
         .collect()
@@ -241,11 +241,15 @@ impl Embedder for CountingEmbedder {
     fn dims(&self) -> usize {
         self.dims_override.unwrap_or_else(|| self.inner.dims())
     }
-    fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+    fn similarity_floor(&self) -> f32 {
+        self.inner.similarity_floor()
+    }
+
+    fn embed_documents(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
         anyhow::ensure!(!self.fail, "test embedding failure");
         self.calls
             .fetch_add(texts.len(), std::sync::atomic::Ordering::Relaxed);
-        self.inner.embed(texts)
+        self.inner.embed_documents(texts)
     }
 }
 

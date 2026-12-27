@@ -171,7 +171,7 @@ fn print_default(
             .collect();
         let mut start = focus
             .as_ref()
-            .map_or(0, |f| f.preview_start(&lines, r, context_lines));
+            .map_or(0, |f| f.preview_start(&lines, context_lines));
         let mut preview = &lines[start..lines.len().min(start.saturating_add(context_lines))];
         // The link points to the first source line actually shown.
         if let Some(first) = preview.iter().position(|line| !line.trim().is_empty()) {
@@ -244,8 +244,7 @@ fn common_indent<'a>(lines: &[&'a str]) -> &'a str {
 }
 
 fn query_highlight_terms(query: &str) -> HashSet<String> {
-    let expanded = crate::synonyms::QueryTerms::new(query).text;
-    crate::tokenize::extract_terms(&expanded)
+    crate::tokenize::query_terms(query)
         .into_iter()
         .filter(|term| term.len() >= 3)
         .collect()

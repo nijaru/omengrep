@@ -7,11 +7,11 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::scan::Fingerprint;
-use crate::types::{Block, block_text};
+use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 7 drops navigation-only occurrences, offsets and skeletons.
-pub const SCHEMA_VERSION: i64 = 7;
+/// Version 8 indexes symbol and filename context separately from content.
+pub const SCHEMA_VERSION: i64 = 8;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -69,17 +69,18 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         -- FTS5 with identifier splitting: search terms channel.
         -- split_identifiers appends camelCase/snake_case splits so
         -- "get user profile" matches getUserProfile.
-        -- block_id (UNINDEXED) carries the integer blocks.id join key.
+        -- The FTS rowid is blocks.id. Break lexical ties in favor of
+        -- production sources without changing the term scores.
         CREATE VIRTUAL TABLE IF NOT EXISTS block_fts USING fts5(
-            block_id UNINDEXED,
-            terms,
+            support UNINDEXED,
+            terms, symbol, filename,
             tokenize = 'unicode61 tokenchars ''_'''
         );
 
         -- Trigram channel for substring identifiers (ripgrep-in-index).
         -- substring matching of "UserProfile" inside "getUserProfile".
         CREATE VIRTUAL TABLE IF NOT EXISTS block_trigram USING fts5(
-            block_id UNINDEXED,
+            support UNINDEXED,
             trigram,
             tokenize = 'trigram'
         );
@@ -170,9 +171,19 @@ pub(crate) fn insert_file(
         ],
     )?;
 
+    let support = rel_path
+        .split(['/', '\\'])
+        .any(|p| matches!(p, "tests" | "test" | "fixtures"));
+    let filename = crate::tokenize::extract_terms(
+        Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default(),
+    )
+    .join(" ");
     for block in blocks {
-        let text = block_text(&block.block_type, &block.name, &block.content);
-        let searchable = crate::tokenize::split_identifiers(&text);
+        let searchable = crate::tokenize::extract_terms(&block.content).join(" ");
+        let symbol = crate::tokenize::extract_terms(&block.name).join(" ");
         tx.execute(
             "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -190,12 +201,12 @@ pub(crate) fn insert_file(
 
         // FTS rowid = block rowid: deletes are O(log n) keyed lookups.
         tx.execute(
-            "INSERT INTO block_fts(rowid, block_id, terms) VALUES (?1, ?1, ?2)",
-            params![block_id, searchable],
+            "INSERT INTO block_fts(rowid, support, terms, symbol, filename) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![block_id, support, searchable, symbol, filename],
         )?;
         tx.execute(
-            "INSERT INTO block_trigram(rowid, block_id, trigram) VALUES (?1, ?1, ?2)",
-            params![block_id, block.name],
+            "INSERT INTO block_trigram(rowid, support, trigram) VALUES (?1, ?2, ?3)",
+            params![block_id, support, block.name],
         )?;
     }
 

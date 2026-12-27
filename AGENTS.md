@@ -20,7 +20,7 @@ cargo test                            # Run tests
 
 ```
 Build: Scan -> Extract -> Catalog (SQLite FTS5); optional embedding -> Vectors (mmap fp16)
-Search: BM25 + trigram + optional exact vector scan -> Shortlist -> Lexical boosts + semantic score -> Results
+Search: BM25 + trigram + optional exact vector scan -> Reciprocal rank fusion -> Results
 
 Index generations (user cache keyed by canonical root; never use checkout `.og/`):
 - Build stages a generation dir, writes the manifest inside it, then flips CURRENT atomically.
@@ -37,7 +37,7 @@ Index generations (user cache keyed by canonical root; never use checkout `.og/`
 | Embeddings | Native static Model2Vec (`minishlab/potion-code-16M-v2`, 256-d) |
 | Vector store | mmap fp16 sidecar + rayon exact scan (no ANN)       |
 | Lexical    | SQLite FTS5 (unicode61 identifier-split terms + trigram names) |
-| Fusion     | RRF (k=60); multiword queries add cosine scores separately |
+| Fusion     | RRF (k=60); exact definitions first |
 
 ## Project Structure
 
@@ -63,10 +63,8 @@ src/
 ├── extract/        # Tree-sitter extraction coordinator (25 languages)
 ├── scan.rs         # File walker (ignore crate, gitignore-aware)
 ├── manifest.rs     # Generation manifest (model identity, dims, schema)
-├── boost.rs        # Code-aware ranking boosts
 ├── output.rs       # Result formatting (default, json, no-content, files-only)
-├── tokenize.rs     # BM25 identifier splitting
-└── synonyms.rs     # Query synonym expansion
+└── tokenize.rs     # Shared identifier splitting and English stemming
 tests/              # CLI and engine integration tests and their fixtures
 bench/              # Benchmarks and frozen corpora; not shipped in the package
 ```
@@ -115,7 +113,7 @@ bench/              # Benchmarks and frozen corpora; not shipped in the package
 - Multiple paths share a result limit. Unindexed files, explicit stdin (`-`), `--hidden` and `--no-ignore` use temporary snapshots.
 - Auto-update: search detects stale files and re-indexes before searching
 - Use `og build --force` for a full rebuild.
-- Model identity pins the vector space: query embedding always uses the manifest's model; model/schema change forces full rebuild
+- Model identity pins the vector space. Encode text with the pinned query encoder; `similar` uses the stored document vector. Model/schema changes require a full rebuild.
 - Current interface: CLI + `--json`; no MCP or daemon is implemented
 - Exit codes: 0 = match found, 1 = no match, 2 = error
 - `og similar` takes `file#name` or `file:line`; ordinary queries are always text.

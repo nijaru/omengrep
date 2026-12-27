@@ -13,8 +13,8 @@ use rayon::prelude::*;
 /// Bytes per vector component in the fp16 sidecar.
 const FP16_BYTES: usize = 2;
 
-/// Reject low similarities and zero-filled rows before fusion.
-pub(crate) const SIMILARITY_FLOOR: f32 = 0.30;
+#[cfg(test)]
+const SIMILARITY_FLOOR: f32 = 0.30;
 
 /// An open vector store for a published generation.
 pub struct VectorStore {
@@ -65,6 +65,21 @@ impl VectorStore {
     fn row(&self, i: usize) -> &[u8] {
         &self.mmap.as_deref().expect("nonempty vector store")
             [i * self.row_bytes..(i + 1) * self.row_bytes]
+    }
+
+    /// Similarity uses the same representation as the indexed documents.
+    pub(crate) fn embedding(&self, id: i64) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            id > 0 && id as usize <= self.len(),
+            "missing vector for block {id}"
+        );
+        Ok(self
+            .row(id as usize - 1)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&lane| half::f16::from_le_bytes(lane).to_f32())
+            .collect())
     }
 
     /// Exact cosine scan: top-k (block rowid, similarity) pairs.

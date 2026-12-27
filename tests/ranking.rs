@@ -59,91 +59,25 @@ fn adjacent_comment_keeps_both_citations_and_respects_filters() {
 }
 
 #[test]
-fn task_vocabulary_finds_compound_symbols_without_a_model() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    fs::write(
-        root.join("main.rs"),
-        "fn gc_generations() {}\nfn cleanup() {}\nfn gc_cache() {}\n",
-    )
-    .unwrap();
-    let hits = run(
-        root,
-        &["cleanup obsolete generation", "--no-semantic", "-n", "1"],
-        0,
-    );
-    assert_eq!(hits[0]["name"], "gc_generations");
-    let hits = run(root, &["cleanup", "--no-semantic", "-n", "1"], 0);
-    assert_eq!(hits[0]["name"], "cleanup");
-}
-
-#[test]
-fn task_actions_match_short_qualified_names_without_promoting_long_test_names() {
+fn keyword_mode_matches_spelling_not_domain_associations() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     fs::write(
         root.join("jobs.rs"),
-        concat!(
-            "fn stop() {}\n",
-            "fn job_cancellation_token() {}\n",
-            "fn test_job_cancellation_token_after_shutdown() {}\n",
-            "fn reconnect_stream() {}\n",
-        ),
+        "fn gc_generations() {}\nfn cancel_job() {}\nfn status() -> u16 { 429 }",
     )
     .unwrap();
-    for (query, expected) in [
-        ("stop a job", "job_cancellation_token"),
-        ("recover stream", "reconnect_stream"),
-        ("stop", "stop"),
+    for query in ["cleanup", "stop", "too many requests"] {
+        run(root, &[query, "--no-semantic"], 1);
+    }
+    for (query, name) in [
+        ("gc generations", "gc_generations"),
+        ("cancel job", "cancel_job"),
+        ("429", "status"),
     ] {
         let hits = run(root, &[query, "--no-semantic"], 0);
-        assert_eq!(hits[0]["name"], expected, "{query}");
+        assert_eq!(hits[0]["name"], name);
     }
-}
-
-#[test]
-fn error_phrases_find_both_status_codes_and_literal_prose() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    fs::write(root.join("response.rs"),
-        "fn check(status: u16) {\n    let max = 1429;\n    prepare();\n    fetch();\n    if status == 429 { wait(); }\n}\n").unwrap();
-    fs::write(
-        root.join("guide.txt"),
-        "Too many requests can overload the service.",
-    )
-    .unwrap();
-    fs::write(root.join("batch.rs"), "fn batch() { let size = 429; }").unwrap();
-    let hits = run(root, &["too many requests", "--no-semantic"], 0);
-    assert!(
-        hits.as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["name"] == "check")
-    );
-    assert!(
-        !hits
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["name"] == "batch")
-    );
-    assert!(
-        hits.as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["file"] == "guide.txt")
-    );
-    og(root)
-        .args([
-            "too many requests",
-            "--no-semantic",
-            "-C",
-            "1",
-            "response.rs",
-        ])
-        .assert()
-        .success()
-        .stdout(predicates::str::contains("if status == 429"));
 }
 
 #[test]
@@ -165,10 +99,10 @@ fn questions_match_the_action_not_just_the_question_words() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     fs::write(root.join("account.rs"),
-        "fn logout() {}\nfn login() {}\nfn sign_up() {}\nfn check_signature() { hash(); }\nfn log_request() { trace(); }").unwrap();
+        "fn sign_out() {}\nfn login() {}\nfn sign_up() {}\nfn check_signature() { hash(); }\nfn log_request() { trace(); }").unwrap();
     fs::write(root.join("guide.txt"), "How do I check the weather?").unwrap();
     for (query, expected) in [
-        ("how do I sign out?", "logout"),
+        ("how do I sign out?", "sign_out"),
         ("log in", "login"),
         ("how can I sign up", "sign_up"),
         ("log_request", "log_request"),
@@ -210,9 +144,23 @@ fn live_code_outranks_fixture_copies_before_limiting() {
         &["--no-semantic", "persist checkpoint fixture", "."],
         0,
     );
-    // Identical text still has a small RRF rank difference. Neither
-    // copy should carry a fixture penalty when fixtures were requested.
+    // A tie-break changes order, not the weight of a fixture's evidence.
     assert!(hits[1]["score"].as_f64().unwrap() > 0.9 * hits[0]["score"].as_f64().unwrap());
+}
+
+#[test]
+fn adjacent_words_find_compact_names_without_a_dictionary() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("service.rs"), "fn moonbeam() {}").unwrap();
+    let hits = run(tmp.path(), &["moon beam", "--no-semantic"], 0);
+    assert_eq!(hits[0]["name"], "moonbeam");
+}
+
+#[test]
+fn filename_alone_does_not_make_every_function_a_hit() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("ledger.rs"), "fn load() {}\nfn save() {}").unwrap();
+    run(tmp.path(), &["ledger", "--no-semantic"], 1);
 }
 
 #[test]
@@ -233,7 +181,8 @@ fn related_word_forms_reach_the_implementation_without_prefix_matches() {
         .assert()
         .success()
         .stdout(predicates::str::contains("constrain_retries"));
-    run(root, &["constraining", "--no-semantic"], 1);
+    let hits = run(root, &["constraining", "--no-semantic"], 0);
+    assert_eq!(hits[0]["name"], "run");
 }
 
 #[test]
