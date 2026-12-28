@@ -79,7 +79,7 @@ pub fn search(
         k,
         with_semantic,
         &Filters::default(),
-        &Scope::All,
+        &[Scope::All],
     )
     .map(|(r, _)| r)
 }
@@ -94,14 +94,14 @@ pub(crate) fn search_with_signal(
     k: usize,
     with_semantic: bool,
     filters: &Filters,
-    scope: &Scope<'_>,
+    scopes: &[Scope<'_>],
 ) -> Result<(Vec<SearchResult>, bool)> {
     if k == 0 || query.trim().is_empty() {
         return Ok((Vec::new(), false));
     }
     let conn = index.catalog();
     let pool = fetch_k(k);
-    let eligible = Candidates::new(conn, filters, scope, None)?;
+    let eligible = Candidates::new(conn, filters, scopes, None)?;
     if eligible.is_empty() {
         return Ok((Vec::new(), false));
     }
@@ -192,7 +192,7 @@ pub(crate) fn similar_filtered(
         return Ok(SimilarMatches::default());
     }
     let pool = fetch_k(k);
-    let eligible = Candidates::new(conn, filters, scope, Some(block_id))?;
+    let eligible = Candidates::new(conn, filters, std::slice::from_ref(scope), Some(block_id))?;
     if eligible.is_empty() {
         return Ok(SimilarMatches::default());
     }
@@ -255,37 +255,39 @@ impl Candidates {
     fn new(
         conn: &Connection,
         filters: &Filters,
-        scope: &Scope<'_>,
+        scopes: &[Scope<'_>],
         seed: Option<i64>,
     ) -> Result<Self> {
-        let only = if matches!(scope, Scope::All) && filters.is_empty() {
-            None
-        } else {
-            let (sql, args) = scope.select_blocks(!filters.regexes.is_empty());
-            let mut ids = HashSet::new();
-            let filtered = !filters.is_empty();
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-            while let Some(row) = rows.next()? {
-                if filtered && !filters.matches_file(Path::new(row.get_ref(1)?.as_str()?)) {
-                    continue;
-                }
-                if !filters.regexes.is_empty() {
-                    let name = row.get_ref(2)?.as_str()?;
-                    let content = row.get_ref(3)?.as_str()?;
-                    let name = (!name.is_empty()).then_some(name);
-                    if !filters
-                        .regexes
-                        .iter()
-                        .all(|re| name.is_some_and(|n| re.is_match(n)) || re.is_match(content))
-                    {
-                        continue;
+        let all = scopes.iter().any(|scope| matches!(scope, Scope::All));
+        let only =
+            if all && filters.is_empty() {
+                None
+            } else {
+                let mut ids = HashSet::new();
+                let filtered = !filters.is_empty();
+                for scope in if all { &[Scope::All] } else { scopes } {
+                    let (sql, args) = scope.select_blocks(!filters.regexes.is_empty());
+                    let mut stmt = conn.prepare_cached(&sql)?;
+                    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+                    while let Some(row) = rows.next()? {
+                        if filtered && !filters.matches_file(Path::new(row.get_ref(1)?.as_str()?)) {
+                            continue;
+                        }
+                        if !filters.regexes.is_empty() {
+                            let name = row.get_ref(2)?.as_str()?;
+                            let content = row.get_ref(3)?.as_str()?;
+                            let name = (!name.is_empty()).then_some(name);
+                            if !filters.regexes.iter().all(|re| {
+                                name.is_some_and(|n| re.is_match(n)) || re.is_match(content)
+                            }) {
+                                continue;
+                            }
+                        }
+                        ids.insert(row.get(0)?);
                     }
                 }
-                ids.insert(row.get(0)?);
-            }
-            Some(ids)
-        };
+                Some(ids)
+            };
         let except = if let Some(id) = seed {
             // Use indexed byte ranges, not lines or full AST spans: sibling
             // arrows may share a line, and a class header omits its methods.
@@ -629,16 +631,16 @@ mod tests {
         }
         let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, &["needle".into()])?;
         let directory = Scope::Directory(base.to_str().unwrap());
-        let candidates = Candidates::new(&conn, &filters, &directory, Some(8))?;
+        let candidates = Candidates::new(&conn, &filters, &[directory], Some(8))?;
         let ids: Vec<_> = (1..=paths.len() as i64)
             .filter(|&id| candidates.contains(id))
             .collect();
         assert_eq!(ids, [1, 2]);
 
         let file = Scope::File(target.to_str().unwrap());
-        let candidates = Candidates::new(&conn, &Filters::default(), &file, None)?;
+        let candidates = Candidates::new(&conn, &Filters::default(), &[file], None)?;
         assert_eq!(candidates.only, Some(HashSet::from([1])));
-        let candidates = Candidates::new(&conn, &filters, &Scope::All, None)?;
+        let candidates = Candidates::new(&conn, &filters, &[Scope::All], None)?;
         assert_eq!(candidates.only, Some(HashSet::from([1, 2, 3, 4, 8, 9])));
         Ok(())
     }

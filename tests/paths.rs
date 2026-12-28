@@ -41,6 +41,47 @@ fn paths_share_one_limit_without_collapsing_matching_basenames() {
 }
 
 #[test]
+fn shared_index_ranks_the_union_before_limiting() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for path in ["a", "b", "other"] {
+        fs::create_dir_all(root.join("project").join(path)).unwrap();
+    }
+    fs::write(
+        root.join("project/a/weak.txt"),
+        "a needle in a very large haystack",
+    )
+    .unwrap();
+    fs::write(root.join("project/b/strong.txt"), "needle needle needle").unwrap();
+    fs::write(root.join("project/other/lib.rs"), "fn needle() {}").unwrap();
+    let expected = search(root, &["project", "-g", "*.txt"]);
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected[0]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("strong.txt")
+    );
+    for paths in [
+        ["project/a", "project/b", "project/b/strong.txt"],
+        ["project/b/strong.txt", "project/a", "project/b"],
+    ] {
+        assert_eq!(search(root, &paths), expected);
+        assert_eq!(
+            search(root, &[paths[0], paths[1], "-n", "1"]),
+            expected[..1]
+        );
+    }
+
+    fs::create_dir(root.join("second")).unwrap();
+    fs::write(root.join("second/lib.rs"), "fn needle() {}").unwrap();
+    let separate = search(root, &["second"]);
+    let mixed = search(root, &["project/a", "second", "project/b"]);
+    assert_eq!(mixed[0], separate[0]);
+    assert_eq!(mixed[1..], expected);
+}
+
+#[test]
 fn sibling_paths_refresh_together_after_edits_deletes_and_ignore_changes() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

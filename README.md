@@ -77,7 +77,7 @@ Directory searches skip hidden and ignored files by default. `--hidden` includes
 
 `og similar` requires an existing index. If `file#name` matches multiple blocks, use `file:line` to select the intended one. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
 
-Path, type, glob, exclude, and regex filters apply before the result limit, which is shared across paths. Repeat `-g` to include patterns or prefix a pattern with `!` to exclude it. The last matching pattern wins. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
+Path, type, glob, exclude, and regex filters apply before the result limit, which is shared across paths. Paths in the same index are ranked together, regardless of argument order. Repeat `-g` to include patterns or prefix a pattern with `!` to exclude it. The last matching pattern wins. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 
 Repeat `-e` (`--regex`) to require several clues in the same block, in any order. Each pattern must match the block name or content. For example, `og -e '(?i)redraw' -e '(?i)changed' "skip unchanged lines" src` excludes blocks that mention only one clue. Previews favor lines that show the most patterns together. Increase `-C` if the matches are far apart. Use a single pattern with `|` for alternatives. Leave filters off when you don’t know the wording.
 

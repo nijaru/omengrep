@@ -20,6 +20,7 @@ git diff | og "migration" -
 
 ### Search
 
+- Paths sharing an index are ranked in one pass. Searching `src docs` no longer gives each directory its own first-place hit before the results are merged.
 - Multiword searches recognize complete code names across word order and naming styles. For example, `image resize` can find `resizeImage` without requiring that literal phrase.
 - Only source names and headings count as block names. Unnamed results have an empty JSON `name`; use `file:line` to reference them. Filenames still provide ranking context.
 - Repeat `-e` to require multiple patterns in the same block, even on different lines. Previews show as many matching patterns together as will fit.

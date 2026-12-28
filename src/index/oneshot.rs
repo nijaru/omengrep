@@ -93,7 +93,7 @@ fn search_files(
     index::publish(&root, dir.path(), None, changes, model, true)?;
     let index = Index::open_at(&root, dir.path())?.with_models(models);
     let (hits, lexical) =
-        retrieve::search_with_signal(&index, query, k, models.is_some(), filters, &Scope::All)?;
+        retrieve::search_with_signal(&index, query, k, models.is_some(), filters, &[Scope::All])?;
     Ok((root, hits, lexical))
 }
 

@@ -1,5 +1,5 @@
 //! Query surface: hybrid text search and explicit block similarity.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -30,15 +30,83 @@ pub fn search_paths(
     if paths.is_empty() {
         paths.push(".".into());
     }
-    let mut seen = HashSet::new();
-    let multiple = paths.len() > 1;
+    let mut targets = search_targets(paths, walk)?;
+    if limit == 0 || query.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
     let models = semantic.then(QueryModels::default);
-    // Keep one open snapshot for sibling paths, not one file handle per argument.
-    let mut snapshot = None;
     let mut results = Vec::new();
     let mut lexical = false;
+    while let Some(target) = targets.pop_front() {
+        let (root, hits, matched) = match target {
+            Target::Index { root, paths } => {
+                let Some(index) = index::open_for_search(&root, quiet, models.as_ref())? else {
+                    // A concurrent clean removed the generation. Fall back to
+                    // the requested paths, never auto-build their ancestor.
+                    for path in paths.into_iter().rev() {
+                        targets.push_front(Target::Path(path));
+                    }
+                    continue;
+                };
+                let scopes = paths
+                    .iter()
+                    .map(|p| Scope::within(&root, p))
+                    .collect::<Result<Vec<_>>>()?;
+                let (hits, matched) =
+                    retrieve::search_with_signal(&index, query, limit, semantic, filters, &scopes)?;
+                (root, hits, matched)
+            }
+            Target::Path(path) if path == Path::new("-") => {
+                index::oneshot::search(None, query, limit, models.as_ref(), filters)?
+            }
+            Target::Path(path) if path.is_file() => {
+                index::oneshot::search(Some(&path), query, limit, models.as_ref(), filters)?
+            }
+            Target::Path(path) if walk.hidden || walk.no_ignore => {
+                index::oneshot::directory(&path, query, limit, models.as_ref(), filters, walk)?
+            }
+            Target::Path(path) => {
+                anyhow::ensure!(
+                    auto_build_enabled(),
+                    "No index found. Automatic indexing is disabled; run 'og build <directory>'."
+                );
+                let Some(index) = index::open_on_demand(&path, quiet, models.as_ref())? else {
+                    continue;
+                };
+                // The newly built root already includes later unindexed
+                // descendants. Keep separate nested indexes independent.
+                targets.retain(|target| !matches!(target, Target::Path(p) if p.starts_with(&path)));
+                let (hits, matched) = retrieve::search_with_signal(
+                    &index,
+                    query,
+                    limit,
+                    semantic,
+                    filters,
+                    &[Scope::All],
+                )?;
+                (path, hits, matched)
+            }
+        };
+        lexical |= matched;
+        merge_hits(&mut results, root, hits, limit);
+    }
+    Ok((results, lexical))
+}
+
+enum Target {
+    Index { root: PathBuf, paths: Vec<PathBuf> },
+    Path(PathBuf),
+}
+
+// Fusion uses positions within each channel. Rank sibling paths together:
+// the best result in a tiny subtree is not necessarily best in the union.
+fn search_targets(paths: Vec<PathBuf>, walk: WalkOptions) -> Result<VecDeque<Target>> {
+    let mut seen = HashSet::new();
+    let mut groups = HashMap::new();
+    let mut targets = VecDeque::new();
     for path in paths {
-        let path = if path.as_os_str() == "-" {
+        let stdin = path == Path::new("-");
+        let path = if stdin {
             path
         } else {
             path.canonicalize()
@@ -47,89 +115,46 @@ pub fn search_paths(
         if !seen.insert(path.clone()) {
             continue;
         }
-        let (root, hits, matched) = if path == Path::new("-") {
-            index::oneshot::search(None, query, limit, models.as_ref(), filters)?
-        } else if walk.hidden || walk.no_ignore {
-            if path.is_file() {
-                index::oneshot::search(Some(&path), query, limit, models.as_ref(), filters)?
-            } else {
-                index::oneshot::directory(&path, query, limit, models.as_ref(), filters, walk)?
+        if !stdin
+            && !walk.hidden
+            && !walk.no_ignore
+            && let Some(root) = index::find_index_root(&path)?
+        {
+            let pos = *groups.entry(root.to_owned()).or_insert_with(|| {
+                targets.push_back(Target::Index {
+                    root: root.to_owned(),
+                    paths: Vec::new(),
+                });
+                targets.len() - 1
+            });
+            if let Target::Index { paths, .. } = &mut targets[pos] {
+                paths.push(path);
             }
         } else {
-            search_resolved(
-                query,
-                path,
-                limit,
-                models.as_ref(),
-                quiet,
-                filters,
-                &mut snapshot,
-            )?
-        };
-        lexical |= matched;
-        // Keep sibling blocks in a file but don't return it again for overlapping scopes.
-        if !multiple {
-            return Ok((
-                hits.into_iter().map(|h| (root.clone(), h)).collect(),
-                lexical,
-            ));
+            targets.push_back(Target::Path(path));
         }
-        let files: HashSet<_> = results
-            .iter()
-            .map(|(root, hit): &LocatedHit| root.join(&hit.file))
-            .collect();
-        results.extend(
-            hits.into_iter()
-                .filter(|hit| !files.contains(&root.join(&hit.file)))
-                .map(|hit| (root.clone(), hit)),
-        );
-        // Exact definitions score above fused candidates. Preserve path order on ties.
-        results.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
-        results.truncate(limit);
     }
-    Ok((results, lexical))
+    Ok(targets)
 }
 
-fn search_resolved(
-    query: &str,
-    start: PathBuf,
-    num_results: usize,
-    models: Option<&QueryModels>,
-    quiet: bool,
-    filters: &Filters,
-    snapshot: &mut Option<index::Index>,
-) -> Result<(PathBuf, Vec<SearchResult>, bool)> {
-    if num_results == 0 || query.trim().is_empty() {
-        return Ok((start, Vec::new(), false));
+fn merge_hits(results: &mut Vec<LocatedHit>, root: PathBuf, hits: Vec<SearchResult>, limit: usize) {
+    // Independent indexes can overlap. Preserve sibling blocks from the
+    // same search and keep argument order for ties across indexes.
+    if results.is_empty() {
+        results.extend(hits.into_iter().map(|hit| (root.clone(), hit)));
+        return;
     }
-    let found = index::find_index_root(&start)?;
-    if let Some(root) = found
-        && snapshot
-            .as_ref()
-            .is_none_or(|idx| Path::new(&idx.manifest().root) != root)
-    {
-        *snapshot = index::open_for_search(root, quiet, models)?;
-    }
-    let index_root = if let Some(root) = found.filter(|_| snapshot.is_some()) {
-        root
-    } else if start.is_file() {
-        return index::oneshot::search(Some(&start), query, num_results, models, filters);
-    } else if auto_build_enabled() {
-        let Some(index) = index::open_on_demand(&start, quiet, models)? else {
-            return Ok((start, Vec::new(), false));
-        };
-        *snapshot = Some(index);
-        start.as_path()
-    } else {
-        anyhow::bail!(
-            "No index found. Automatic indexing is disabled; run 'og build <directory>'."
-        );
-    };
-    let scope = Scope::within(index_root, &start)?;
-    let idx = snapshot.as_ref().expect("selected index");
-    let (hits, lexical) =
-        retrieve::search_with_signal(idx, query, num_results, models.is_some(), filters, &scope)?;
-    Ok((index_root.to_path_buf(), hits, lexical))
+    let files: HashSet<_> = results
+        .iter()
+        .map(|(root, hit)| root.join(&hit.file))
+        .collect();
+    results.extend(
+        hits.into_iter()
+            .filter(|hit| !files.contains(&root.join(&hit.file)))
+            .map(|hit| (root.clone(), hit)),
+    );
+    results.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+    results.truncate(limit);
 }
 
 fn auto_build_enabled() -> bool {
