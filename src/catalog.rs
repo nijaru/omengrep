@@ -68,7 +68,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_pending_vectors ON blocks(id) WHERE vector_pending = 1;
 
         -- FTS5 with identifier splitting: search terms channel.
-        -- split_identifiers appends camelCase/snake_case splits so
+        -- extract_terms appends camelCase/snake_case splits so
         -- "get user profile" matches getUserProfile.
         -- The FTS rowid is blocks.id. Break lexical ties in favor of
         -- production sources without changing the term scores.

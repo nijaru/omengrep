@@ -39,23 +39,6 @@ fn split_word(word: &str) -> Vec<String> {
     if parts.len() > 1 { parts } else { Vec::new() }
 }
 
-/// Split code identifiers for BM25 text search.
-///
-/// Finds camelCase and snake_case identifiers in the text and appends
-/// their lowercase split forms. This allows BM25 to match queries like
-/// "get user profile" against identifiers like `getUserProfile`.
-///
-/// The original text is preserved — split terms are appended at the end.
-pub fn split_identifiers(text: &str) -> String {
-    let extra: Vec<_> = identifier_parts(text).flatten().collect();
-
-    if extra.is_empty() {
-        return text.to_string();
-    }
-
-    format!("{text} {}", extra.join(" "))
-}
-
 fn identifier_parts(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     IDENT_RE
         .find_iter(text)
@@ -78,13 +61,6 @@ fn normalize(word: String) -> String {
     word
 }
 
-/// Lowercase words including whole identifiers and their components, before stemming.
-pub fn words(text: &str) -> Vec<String> {
-    literal_words(text)
-        .chain(identifier_parts(text).flatten())
-        .collect()
-}
-
 fn literal_words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
@@ -92,20 +68,19 @@ fn literal_words(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 pub(crate) fn extract_terms(text: &str) -> Vec<String> {
-    words(text).into_iter().map(normalize).collect()
+    literal_words(text)
+        .chain(identifier_parts(text).flatten())
+        .map(normalize)
+        .collect()
 }
 
 pub(crate) fn query_terms(query: &str) -> Vec<String> {
-    query_words(query).into_iter().map(normalize).collect()
-}
-
-/// Unstemmed query words with the same question-word filtering as lexical search.
-pub fn query_words(query: &str) -> Vec<String> {
     let (groups, keep) = query_groups(query);
     groups
         .into_iter()
         .flatten()
         .filter(|word| keep(word))
+        .map(normalize)
         .collect()
 }
 
@@ -167,87 +142,49 @@ mod tests {
     }
 
     #[test]
-    fn camel_case() {
-        let result = split_identifiers("getUserProfile");
-        assert!(result.starts_with("getUserProfile"));
-        assert!(result.contains("get"));
-        assert!(result.contains("user"));
-        assert!(result.contains("profile"));
+    fn keeps_identifiers_and_appends_their_parts_in_order() {
+        assert_eq!(
+            extract_terms("getUserProfile set_user_profile"),
+            [
+                "getuserprofil",
+                "set_user_profile",
+                "get",
+                "user",
+                "profil",
+                "set",
+                "user",
+                "profil"
+            ]
+        );
+        assert_eq!(
+            extract_terms("HTTPSConnection"),
+            ["httpsconnect", "https", "connect"]
+        );
     }
 
     #[test]
-    fn snake_case() {
-        let result = split_identifiers("get_user_profile");
-        assert!(result.starts_with("get_user_profile"));
-        assert!(result.contains("get"));
-        assert!(result.contains("user"));
-        assert!(result.contains("profile"));
+    fn splits_identifiers_in_source_without_duplicating_plain_words() {
+        assert_eq!(
+            extract_terms("pub fn handleSearch(query: &str)"),
+            [
+                "pub",
+                "fn",
+                "handlesearch",
+                "queri",
+                "str",
+                "handl",
+                "search"
+            ]
+        );
     }
 
     #[test]
-    fn upper_camel() {
-        let result = split_identifiers("HTTPSConnection");
-        assert!(result.contains("https"));
-        assert!(result.contains("connection"));
-    }
-
-    #[test]
-    fn no_split_needed() {
-        let result = split_identifiers("hello world");
-        assert_eq!(result, "hello world");
-    }
-
-    #[test]
-    fn short_words_skipped() {
-        let result = split_identifiers("fn do");
-        assert_eq!(result, "fn do");
-    }
-
-    #[test]
-    fn mixed_content() {
-        let result = split_identifiers("pub fn handleSearch(query: &str)");
-        assert!(result.contains("handle"));
-        assert!(result.contains("search"));
-    }
-
-    #[test]
-    fn embedding_text_format() {
-        let text = "function getUserProfile\npub fn get_user_profile(db: &Db) -> Result<Profile> {";
-        let result = split_identifiers(text);
-        assert!(result.contains("get"));
-        assert!(result.contains("user"));
-        assert!(result.contains("profile"));
-    }
-
-    #[test]
-    fn preserves_term_frequency() {
-        let result = split_identifiers("getUserProfile setUserProfile");
-        let extra = result.split("setUserProfile ").nth(1).unwrap_or("");
-        let terms: Vec<&str> = extra.split_whitespace().collect();
-        // "user" and "profile" appear in both identifiers, so they should be repeated
-        assert_eq!(terms.iter().filter(|&&t| t == "user").count(), 2);
-        assert_eq!(terms.iter().filter(|&&t| t == "profile").count(), 2);
-    }
-
-    #[test]
-    fn extract_terms_camel() {
-        let terms = words("getUserProfile");
-        assert!(terms.contains(&"get".to_string()));
-        assert!(terms.contains(&"user".to_string()));
-        assert!(terms.contains(&"profile".to_string()));
-    }
-
-    #[test]
-    fn extract_terms_plain() {
-        let terms = extract_terms("search");
-        assert!(terms.contains(&"search".to_string()));
-    }
-
-    #[test]
-    fn extract_terms_query() {
-        let terms = words("error handling");
-        assert!(terms.contains(&"error".to_string()));
-        assert!(terms.contains(&"handling".to_string()));
+    fn query_and_catalog_share_normalization() {
+        assert_eq!(
+            query_terms("how is error handling"),
+            extract_terms("error handling")
+        );
+        assert_eq!(query_terms("error handling"), ["error", "handl"]);
     }
 
     #[test]
