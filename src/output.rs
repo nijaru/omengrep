@@ -216,10 +216,15 @@ fn print_default(
             line_style.style(r.line + start),
         )?;
         if !matches!(r.block_type.as_str(), "text" | "file") {
+            let name = if r.name.is_empty() {
+                "anonymous"
+            } else {
+                &r.name
+            };
             write!(
                 out,
                 "  {}  {}",
-                bold.style(printable(&r.name, false)),
+                bold.style(printable(name, false)),
                 dim.style(printable(&r.block_type, false))
             )?;
         }

@@ -156,6 +156,7 @@ impl Index {
                     row.get_ref(1)?.as_str()?,
                     row.get_ref(2)?.as_str()?,
                     row.get_ref(3)?.as_str()?,
+                    path,
                 );
                 by_text.insert(text, store.encoded_row(row.get(0)?)?);
             }

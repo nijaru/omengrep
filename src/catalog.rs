@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 15 separates Rust docs and keeps outer attributes on declarations.
-pub const SCHEMA_VERSION: i64 = 15;
+/// Version 16 reserves indexed names for source symbols and headings.
+pub const SCHEMA_VERSION: i64 = 16;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

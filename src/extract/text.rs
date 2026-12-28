@@ -53,7 +53,7 @@ pub(super) fn append_gap(
         source,
         start..start + trimmed.len(),
         line,
-        (filename(file), "file"),
+        ("", "file"),
         &[],
     );
 }
@@ -66,24 +66,17 @@ fn plain_passages(file: &str, source: &str, kind: &str) -> Vec<Block> {
         source,
         0..source.len(),
         0,
-        (filename(file), kind),
+        ("", kind),
         &[],
     );
     blocks
-}
-
-fn filename(file: &str) -> &str {
-    Path::new(file)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("text")
 }
 
 fn markdown_passages(file: &str, source: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut examples = Vec::new();
     let mut append_section = |bytes, line, title: Option<&str>, examples: &[Range<usize>]| {
-        let label = title.map_or((filename(file), "text"), |name| (name, "section"));
+        let label = title.map_or(("", "text"), |name| (name, "section"));
         append_passages(&mut blocks, file, source, bytes, line, label, examples);
     };
     let mut paragraph = None;
@@ -294,15 +287,18 @@ mod tests {
         let source =
             format!("# Options\r\n| Name | Value | Default |\r\n|:---|---:|---|\r\n{row}{row}");
         assert_eq!(
-            block_text("section", "Options", &source),
+            block_text("section", "Options", &source, "settings.md"),
             "section Options\n# Options\r\nName Value Default\ncolor red\\|blue -\ncolor red\\|blue -\n"
         );
         let example = format!("```markdown\n{source}```\n");
         assert_eq!(
-            block_text("section", "Example", &example),
+            block_text("section", "Example", &example, "example.md"),
             format!("section Example\n{example}")
         );
-        assert_eq!(block_text("file", "data", row), format!("file data\n{row}"));
+        assert_eq!(
+            block_text("file", "", row, "src/data"),
+            format!("file data\n{row}")
+        );
     }
 
     #[test]

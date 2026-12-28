@@ -12,7 +12,7 @@ pub struct Block {
     pub file: String,
     /// Block type (function, class, method, text, section, etc.)
     pub block_type: String,
-    /// Name of the block (function/class name, or header text).
+    /// Source declaration or heading; empty for unnamed blocks.
     pub name: String,
     /// Start line (0-indexed).
     pub start_line: usize,
@@ -23,7 +23,16 @@ pub struct Block {
 }
 
 /// Document representation shared by full builds and incremental backfills.
-pub(crate) fn block_text(kind: &str, name: &str, content: &str) -> String {
+pub(crate) fn block_text(kind: &str, name: &str, content: &str, file: &str) -> String {
+    // Keep filename context for prose and source gaps without inventing a symbol.
+    let name = if matches!(kind, "file" | "text") {
+        std::path::Path::new(file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+    } else {
+        name
+    };
     if kind != "section" || !content.contains('|') {
         return format!("{kind} {name}\n{content}");
     }
@@ -42,7 +51,7 @@ pub struct SearchResult {
     /// Block type.
     #[serde(rename = "type")]
     pub block_type: String,
-    /// Block name.
+    /// Source declaration or heading; empty for unnamed blocks.
     pub name: String,
     /// Start line (1-indexed).
     pub line: usize,

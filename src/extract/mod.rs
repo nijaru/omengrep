@@ -291,7 +291,7 @@ fn decorated_block_type(node: &tree_sitter::Node) -> Option<&'static str> {
 fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
     // Unbound callbacks don't define symbols named after their parameters.
     if node.kind() == "arrow_function" {
-        return "anonymous".to_string();
+        return String::new();
     }
     let field = if node.kind() == "field_definition" {
         "property"
@@ -339,7 +339,7 @@ fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
         }
     }
 
-    "anonymous".to_string()
+    String::new()
 }
 
 fn body_node(node: Node<'_>) -> Option<Node<'_>> {
@@ -386,7 +386,7 @@ mod tests {
             for (arrow, expected) in arrows.into_iter().zip(["() => 1", "() => 2"]) {
                 let start = source.find(expected).unwrap();
                 assert_eq!(arrow.start_byte, start);
-                assert_eq!(arrow.name, "anonymous");
+                assert!(arrow.name.is_empty());
                 assert_eq!((arrow.start_line, arrow.end_line), (0, 0));
                 assert_eq!(arrow.content, expected);
             }
@@ -408,7 +408,7 @@ mod tests {
                 functions,
                 [
                     ("flatten", source.lines().next().unwrap()),
-                    ("anonymous", "item => item.value"),
+                    ("", "item => item.value"),
                     ("left", "left = x => x"),
                     ("right", "right = y => y"),
                     ("resize", "resize = n => n * 2"),
@@ -429,7 +429,7 @@ mod tests {
             assert_eq!(blocks.len(), 3);
             assert_eq!(blocks[0].content, first);
             assert_eq!(blocks[0].start_byte, 0);
-            assert_eq!(blocks[0].name, "anonymous");
+            assert!(blocks[0].name.is_empty());
             assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 4));
             assert_eq!(blocks[1].content, "() => cancel()");
             assert_eq!(blocks[2].content, second);
@@ -512,10 +512,10 @@ mod tests {
         assert_eq!(
             spans,
             [
-                ("view.rs", 0, 2),
-                ("view.rs", 3, 4),
+                ("", 0, 2),
+                ("", 3, 4),
                 ("grow", 5, 7),
-                ("view.rs", 8, 8),
+                ("", 8, 8),
                 ("restore", 9, 9)
             ]
         );

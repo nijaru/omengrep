@@ -636,8 +636,12 @@ fn store_files(
             .unwrap_or_default();
         catalog::insert_file(conn, &path, fingerprint, &hash, &blocks, |block, id| {
             if !previous.is_empty()
-                && let Some(bytes) =
-                    previous.get(&block_text(&block.block_type, &block.name, &block.content))
+                && let Some(bytes) = previous.get(&block_text(
+                    &block.block_type,
+                    &block.name,
+                    &block.content,
+                    &path,
+                ))
                 && let Some(writer) = vectors.as_deref_mut()
             {
                 writer.write_encoded(id, bytes)?;
@@ -670,7 +674,7 @@ fn embed_pending(
 ) -> Result<()> {
     {
         let mut stmt = conn.prepare(
-            "SELECT id, block_type, name, content FROM blocks WHERE vector_pending = 1 ORDER BY id",
+            "SELECT id, block_type, name, content, file FROM blocks WHERE vector_pending = 1 ORDER BY id",
         )?;
         let mut rows = stmt.query([])?;
         loop {
@@ -684,6 +688,7 @@ fn embed_pending(
                     row.get_ref(1)?.as_str()?,
                     row.get_ref(2)?.as_str()?,
                     row.get_ref(3)?.as_str()?,
+                    row.get_ref(4)?.as_str()?,
                 ));
             }
             if ids.is_empty() {

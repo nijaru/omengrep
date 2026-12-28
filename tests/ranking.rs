@@ -241,6 +241,31 @@ fn adjacent_words_find_compact_names_without_a_dictionary() {
 }
 
 #[test]
+fn display_labels_are_not_source_symbols() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("events.ts"),
+        "items.map(item => item.value);\nfunction anonymous() { return 42; }\n",
+    )
+    .unwrap();
+    fs::write(root.join("quasar.txt"), "Unrelated paragraph.").unwrap();
+    fs::write(root.join("quasar.rs"), "// Unrelated source gap.\n").unwrap();
+
+    let hits = run(root, &["anonymous", "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["line"], 2);
+    let hits = run(root, &["value", "--no-semantic"], 0);
+    assert_eq!(hits[0]["name"], "");
+    run(root, &["value", "--no-semantic", "-e", "^anonymous$"], 1);
+    run(root, &["value", "--no-semantic", "-e", "^$"], 1);
+    run(root, &["quasar", "--no-semantic"], 1);
+    run(root, &["unrelated", "--no-semantic", "-e", "quasar"], 1);
+    let hits = run(root, &["unrelated", "--no-semantic"], 0);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn filename_alone_does_not_make_every_function_a_hit() {
     let tmp = tempdir().unwrap();
     fs::write(tmp.path().join("ledger.rs"), "fn load() {}\nfn save() {}").unwrap();

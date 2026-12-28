@@ -205,18 +205,25 @@ pub(crate) fn similar_filtered(
     };
     // Choose shared, discriminating terms from this corpus, rather than
     // maintaining lists of programming keywords for each language.
-    // A two-block index has no third document to distinguish boilerplate.
+    // With just one independent neighbor there is no third document to
+    // distinguish boilerplate. Enclosing blocks repeat the seed's terms.
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.og_words USING fts5vocab(main, block_fts, row)",
     )?;
     let mut stmt = conn.prepare_cached(
         "SELECT term FROM temp.og_words WHERE term IN (SELECT value FROM json_each(?1))
-         AND doc > 1 AND doc < (SELECT max(3, count(*)) FROM blocks)
+         AND doc > 1 AND doc < (SELECT max(?2, count(*)) FROM blocks)
          ORDER BY doc, term LIMIT 64",
     )?;
     let terms = crate::tokenize::extract_terms(&ref_content);
     let shared = stmt
-        .query_map([serde_json::to_string(&terms)?], |r| r.get::<_, String>(0))?
+        .query_map(
+            rusqlite::params![
+                serde_json::to_string(&terms)?,
+                eligible.except.len() as i64 + 2
+            ],
+            |r| r.get::<_, String>(0),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut ref_terms: Vec<_> = shared.iter().map(|term| fts_quote(term)).collect();
     // Even if it occurs in every file, the referenced symbol itself
@@ -266,10 +273,11 @@ impl Candidates {
                 if !filters.regexes.is_empty() {
                     let name = row.get_ref(2)?.as_str()?;
                     let content = row.get_ref(3)?.as_str()?;
+                    let name = (!name.is_empty()).then_some(name);
                     if !filters
                         .regexes
                         .iter()
-                        .all(|re| re.is_match(name) || re.is_match(content))
+                        .all(|re| name.is_some_and(|n| re.is_match(n)) || re.is_match(content))
                     {
                         continue;
                     }
@@ -382,7 +390,10 @@ fn bm25_search(
     let expr = phrases.join(" OR ");
     // File context can distinguish otherwise identical methods, but
     // matching only a filename should not return every block in it.
-    let expr = format!("{{terms symbol}} : ({expr}) AND ({expr})");
+    // Only positive FTS5 phrases contribute to BM25. Subtract filename-only
+    // hits so the eligibility check doesn't score source terms a second time
+    // using a different document frequency.
+    let expr = format!("({expr}) NOT (filename : ({expr}) NOT {{terms symbol}} : ({expr}))");
     fts_search(conn, "block_fts", &expr, k, eligible)
 }
 
@@ -586,6 +597,29 @@ mod tests {
         assert_eq!(candidates.only, Some(HashSet::from([1])));
         let candidates = Candidates::new(&conn, &filters, &Scope::All, None)?;
         assert_eq!(candidates.only, Some(HashSet::from([1, 2, 3, 4, 8, 9])));
+        Ok(())
+    }
+
+    #[test]
+    fn filename_gate_preserves_single_pass_bm25_scores() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE block_fts USING fts5(support UNINDEXED, terms, symbol, filename);
+             INSERT INTO block_fts VALUES
+               (0, 'read', 'load', 'journal'),
+               (0, 'read journal', 'load', 'other'),
+               (0, 'write', 'save', 'journal'),
+               (0, 'write', 'read', 'other');",
+        )?;
+        let all = Candidates {
+            only: None,
+            except: vec![],
+        };
+        let phrases = [fts_quote("read"), fts_quote("journal")];
+        let mut expected = fts_search(&conn, "block_fts", &phrases.join(" OR "), 4, &all)?;
+        assert_eq!(expected.len(), 4);
+        expected.retain(|&(id, _)| id != 3);
+        assert_eq!(bm25_search(&conn, &phrases, 4, &all)?, expected);
         Ok(())
     }
 
