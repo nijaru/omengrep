@@ -4,25 +4,31 @@ use std::collections::HashMap;
 use crate::tokenize::{extract_terms, query_terms};
 
 pub(crate) struct Focus {
-    phrase: String,
+    phrase: Option<String>,
     words: HashMap<String, u64>,
 }
 
 impl Focus {
     pub fn new(query: &str) -> Self {
+        let mut focus = Self::from_terms(query_terms(query));
+        focus.phrase = Some(query.trim().to_lowercase());
+        focus
+    }
+
+    pub fn from_terms(terms: Vec<String>) -> Self {
         let mut words = HashMap::new();
-        for term in query_terms(query).into_iter().take(64) {
+        for term in terms.into_iter().take(64) {
             let bit = 1 << words.len();
             words.entry(term).or_insert(bit);
         }
         Self {
-            phrase: query.trim().to_lowercase(),
+            phrase: None,
             words,
         }
     }
 
     pub fn preview_start(&self, lines: &[&str], limit: usize) -> usize {
-        if lines.len() <= limit || limit == 0 || self.phrase.is_empty() {
+        if lines.len() <= limit || limit == 0 || (self.phrase.is_none() && self.words.is_empty()) {
             return 0;
         }
         let centered = |i: usize| i.saturating_sub(limit / 2).min(lines.len() - limit);
@@ -30,7 +36,9 @@ impl Focus {
         let mut repeated = 0;
         let mut masks = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
-            if line.to_lowercase().contains(&self.phrase) {
+            if let Some(phrase) = &self.phrase
+                && line.to_lowercase().contains(phrase)
+            {
                 return centered(i);
             }
             let mask = extract_terms(line)
@@ -41,10 +49,16 @@ impl Focus {
             seen |= mask;
             masks.push(mask);
         }
+        // For similarity, center on one expression with shared vocabulary.
+        // Neighboring boilerplate can outvote it across a wider window.
+        let width = if self.phrase.is_some() {
+            limit.min(5)
+        } else {
+            1
+        };
         // Count corroboration once per term, so a repeated label can't
         // outweigh several distinct matches. For otherwise equal centers,
         // prefer rare terms and leave room after the first matching line.
-        let width = limit.min(5);
         let mut best = (0, 0, 0, 0, 0);
         let mut start = 0;
         for (i, window) in masks.windows(width).enumerate() {

@@ -1081,6 +1081,39 @@ fn text_search_preview_opens_at_the_shown_source_line() {
 }
 
 #[test]
+fn similar_preview_centers_on_shared_logic_without_moving_the_block() {
+    let tmp = TempDir::new().unwrap();
+    let candidate = "fn layout() {\n    prepare();\n    measure();\n    draw();\n    let size = visible_width(label).min(cap);\n    finish(size);\n}";
+    std::fs::write(
+        tmp.path().join("layout.rs"),
+        format!("{candidate}\nfn header() {{ visible_width(label).min(cap); }}\n"),
+    )
+    .unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "--deterministic", "-q", "."])
+        .assert()
+        .success();
+    let search = |args: &[&str]| {
+        og().current_dir(tmp.path())
+            .args(["similar", "-q", "--no-semantic"])
+            .args(args)
+            .arg("layout.rs#header")
+            .assert()
+            .success()
+    };
+    search(&["-C", "1"]).stdout(
+        predicate::str::contains("layout.rs:5")
+            .and(predicate::str::contains("visible_width(label)")),
+    );
+    search(&["-C", "1", "-e", "prepare"]).stdout(predicate::str::contains("layout.rs:2"));
+    search(&["-C", "0"]).stdout(predicate::str::contains("layout.rs:1"));
+    let out = search(&["--json"]);
+    let hits: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[0]["content"], candidate);
+}
+
+#[test]
 fn filtered_previews_show_the_joint_evidence_in_search_and_similar() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_str().unwrap();

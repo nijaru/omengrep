@@ -173,7 +173,7 @@ fn main() -> Result<()> {
             OutputFormat::Default,
             false,
             3,
-            Some(&args.query),
+            output::Preview::Query(&args.query),
             None,
             &[],
         )?;

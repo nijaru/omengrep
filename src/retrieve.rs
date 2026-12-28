@@ -164,6 +164,14 @@ pub fn similar(
         &Filters::default(),
         &Scope::All,
     )
+    .map(|matches| matches.hits)
+}
+
+#[derive(Default)]
+pub struct SimilarMatches {
+    pub hits: Vec<SearchResult>,
+    /// Normalized shared terms, rarest first, before FTS quoting.
+    pub terms: Vec<String>,
 }
 
 pub(crate) fn similar_filtered(
@@ -173,7 +181,7 @@ pub(crate) fn similar_filtered(
     with_semantic: bool,
     filters: &Filters,
     scope: &Scope<'_>,
-) -> Result<Vec<SearchResult>> {
+) -> Result<SimilarMatches> {
     let conn = index.catalog();
     let (block_id, name, ref_content) =
         resolve_reference(conn, file, reference)?.with_context(|| match reference {
@@ -181,12 +189,12 @@ pub(crate) fn similar_filtered(
             BlockRef::Line(line) => format!("no indexed block at {file}:{line}"),
         })?;
     if k == 0 {
-        return Ok(Vec::new());
+        return Ok(SimilarMatches::default());
     }
     let pool = fetch_k(k);
     let eligible = Candidates::new(conn, filters, scope, Some(block_id))?;
     if eligible.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SimilarMatches::default());
     }
     let vector_hits = if with_semantic {
         index.rank_vectors(VectorQuery::Block(block_id), pool, |id| {
@@ -207,11 +215,10 @@ pub(crate) fn similar_filtered(
          ORDER BY doc, term LIMIT 64",
     )?;
     let terms = crate::tokenize::extract_terms(&ref_content);
-    let mut ref_terms = stmt
-        .query_map([serde_json::to_string(&terms)?], |r| {
-            Ok(fts_quote(r.get_ref(0)?.as_str()?))
-        })?
+    let shared = stmt
+        .query_map([serde_json::to_string(&terms)?], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ref_terms: Vec<_> = shared.iter().map(|term| fts_quote(term)).collect();
     // Even if it occurs in every file, the referenced symbol itself
     // is direct evidence (including a call in another language).
     ref_terms.extend(
@@ -223,7 +230,10 @@ pub(crate) fn similar_filtered(
     ref_terms.dedup();
     let bm25_hits = bm25_search(conn, &ref_terms, pool, &eligible)?;
 
-    hydrate(conn, fuse(&[vector_hits, bm25_hits], k))
+    Ok(SimilarMatches {
+        hits: hydrate(conn, fuse(&[vector_hits, bm25_hits], k))?,
+        terms: shared,
+    })
 }
 
 /// One eligibility set for all channels. The common all-files query

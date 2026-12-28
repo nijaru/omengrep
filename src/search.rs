@@ -149,7 +149,7 @@ pub fn run_similar(
     with_semantic: bool,
     quiet: bool,
     filters: &Filters,
-) -> Result<(PathBuf, Vec<SearchResult>)> {
+) -> Result<(PathBuf, retrieve::SimilarMatches)> {
     let abs = reference
         .path
         .canonicalize()

@@ -61,7 +61,7 @@ pub fn run(
         params.format,
         false,
         params.context_lines,
-        Some(query),
+        output::Preview::Query(query),
         params.highlight.then_some(query),
         filters.regexes(),
     )
@@ -91,7 +91,7 @@ pub fn run_similar(
         &filters,
     )?;
 
-    if results.is_empty() {
+    if results.hits.is_empty() {
         return no_match(params.format, params.quiet, "No similar code found");
     }
 
@@ -100,11 +100,15 @@ pub fn run_similar(
         _ => None,
     };
     output::print_results(
-        results.into_iter().map(|hit| (root.clone(), hit)).collect(),
+        results
+            .hits
+            .into_iter()
+            .map(|hit| (root.clone(), hit))
+            .collect(),
         params.format,
         true,
         params.context_lines,
-        None,
+        output::Preview::Similar(results.terms),
         highlight,
         filters.regexes(),
     )

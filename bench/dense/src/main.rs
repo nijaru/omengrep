@@ -213,7 +213,7 @@ fn main() -> Result<()> {
         },
         false,
         3,
-        Some(&args.query),
+        output::Preview::Query(&args.query),
         Some(&args.query),
         &[],
     )

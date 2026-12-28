@@ -87,13 +87,18 @@ fn display_paths(previews: bool) -> impl Fn(&Path, &str) -> PathBuf {
     }
 }
 
+pub enum Preview<'a> {
+    Query(&'a str),
+    Similar(Vec<String>),
+}
+
 /// Print search results in the specified format.
 pub fn print_results(
     mut results: Vec<(PathBuf, SearchResult)>,
     format: OutputFormat,
     show_score: bool,
     context_lines: usize,
-    preview_query: Option<&str>,
+    preview: Preview<'_>,
     highlight_query: Option<&str>,
     regexes: &[regex::Regex],
 ) -> anyhow::Result<()> {
@@ -137,7 +142,7 @@ pub fn print_results(
             &results,
             show_score,
             context_lines,
-            preview_query,
+            preview,
             highlight_query,
             regexes,
         )?;
@@ -149,7 +154,7 @@ fn print_default(
     results: &[SearchResult],
     show_score: bool,
     context_lines: usize,
-    preview_query: Option<&str>,
+    preview: Preview<'_>,
     highlight_query: Option<&str>,
     regexes: &[regex::Regex],
 ) -> io::Result<()> {
@@ -157,7 +162,10 @@ fn print_default(
     let style = output_style(color);
     let mut out = io::stdout().lock();
 
-    let focus = preview_query.map(focus::Focus::new);
+    let focus = match preview {
+        Preview::Query(query) => focus::Focus::new(query),
+        Preview::Similar(terms) => focus::Focus::from_terms(terms),
+    };
     let highlight_terms = highlight_query.filter(|_| color).map(query_highlight_terms);
     let path_style = style(Style::new().cyan());
     let line_style = style(Style::new().yellow());
@@ -172,9 +180,7 @@ fn print_default(
             .into_iter()
             .flat_map(str::lines)
             .collect();
-        let preferred = focus
-            .as_ref()
-            .map_or(0, |f| f.preview_start(&lines, context_lines));
+        let preferred = focus.preview_start(&lines, context_lines);
         let mut start = focus::filtered_start(
             r.content.as_deref().unwrap_or_default(),
             lines.len(),
