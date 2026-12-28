@@ -117,7 +117,7 @@ Tree-sitter finds functions, classes, and other definitions. Passages cover text
 2. **BM25** — SQLite FTS5 searches the source and symbol name. It splits identifiers, matches English word forms, and looks for adjacent words together and separately. Filename matches help rank blocks but aren't enough on their own. Common question words drop out of keyword search when more specific words remain.
 3. **Trigram** — substring matching over block names.
 
-A bare query that matches a function, method, or class name exactly (including case) returns that definition first. Other results combine channel ranks with reciprocal rank fusion. The embedding model sees the original query, not a list of guessed synonyms. `--no-semantic` uses only the two lexical channels.
+A bare query that matches a function, method, or class name exactly (including case) returns that definition first. Other results combine channel ranks with reciprocal rank fusion. Equal scores favor name matches, then semantic matches, then keyword matches, preserving rank within each channel. The embedding model sees the original query, not a list of guessed synonyms. `--no-semantic` uses only the two lexical channels.
 
 `og similar` uses the reference block's stored vector and shared keywords. It excludes the reference itself.
 

@@ -29,14 +29,19 @@ type Channel = Vec<(i64, f32)>;
 
 /// Reciprocal rank fusion keeps unrelated score scales out of the merge.
 fn fuse(channels: &[Channel], k: usize) -> Channel {
-    let mut scores = HashMap::<i64, f32>::new();
+    // Stable ties follow the channel rankings, not SQLite insertion order.
+    let mut positions = HashMap::new();
+    let mut ranked = Channel::new();
     for channel in channels {
         for (i, &(id, _)) in channel.iter().enumerate() {
-            *scores.entry(id).or_default() += 1.0 / (RRF_K + i as f32 + 1.0);
+            let pos = *positions.entry(id).or_insert_with(|| {
+                ranked.push((id, 0.0));
+                ranked.len() - 1
+            });
+            ranked[pos].1 += 1.0 / (RRF_K + i as f32 + 1.0);
         }
     }
-    let mut ranked: Channel = scores.into_iter().collect();
-    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(k);
     ranked
 }
@@ -120,18 +125,19 @@ pub(crate) fn search_with_signal(
     }
     phrases.sort_unstable();
     phrases.dedup();
-    let mut channels = vec![
-        bm25_search(conn, &phrases, pool, &eligible)?,
-        trigram_search(conn, query, pool, &eligible)?,
-    ];
-    let lexical_ids: HashSet<_> = channels.iter().flatten().map(|&(id, _)| id).collect();
+    let names = trigram_search(conn, query, pool, &eligible)?;
+    let terms = bm25_search(conn, &phrases, pool, &eligible)?;
+    let lexical_ids: HashSet<_> = names.iter().chain(&terms).map(|&(id, _)| id).collect();
     let lexical_matched = !definitions.is_empty() || !lexical_ids.is_empty();
-    if with_semantic {
-        channels
-            .push(index.rank_vectors(VectorQuery::Text(query), pool, |id| eligible.contains(id))?);
-    }
+    let vectors = if with_semantic {
+        index.rank_vectors(VectorQuery::Text(query), pool, |id| eligible.contains(id))?
+    } else {
+        Vec::new()
+    };
     let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
-    let mut fused = fuse(&channels, k);
+    // On equal evidence, prefer a literal name match, then a semantic
+    // neighbor over a hit that may match only one word of the query.
+    let mut fused = fuse(&[names, vectors, terms], k);
     fused.retain(|(id, _)| !exact_ids.contains(id));
     let remaining = k - definitions.len();
     fused.truncate(remaining);
@@ -589,6 +595,23 @@ mod tests {
     fn fusion_combines_signals_before_limiting() {
         let hits = fuse(&[vec![(1, 0.9), (2, 0.8)], vec![(3, 0.8), (2, 0.7)]], 1);
         assert_eq!(hits, [(2, 2.0 / (RRF_K + 2.0))]);
+    }
+
+    #[test]
+    fn equal_fusion_scores_follow_channel_priority_before_limiting() {
+        for (first, second) in [(1, 9), (9, 1)] {
+            let hits = fuse(&[vec![(first, 0.4)], vec![(second, 0.9)]], 1);
+            assert_eq!(hits, [(first, 1.0 / (RRF_K + 1.0))]);
+            let tied = fuse(
+                &[
+                    vec![(first, 0.4), (second, 0.3)],
+                    vec![(second, 0.9), (first, 0.8)],
+                ],
+                2,
+            );
+            assert_eq!(tied[0].1, tied[1].1);
+            assert_eq!(tied[0].0, first);
+        }
     }
 
     #[test]
