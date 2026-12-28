@@ -181,7 +181,11 @@ fn print_default(
             .into_iter()
             .flat_map(str::lines)
             .collect();
-        let preferred = focus.preview_start(&lines, context_lines);
+        let name = match r.block_type.as_str() {
+            "function" | "method" | "class" => r.name.as_str(),
+            _ => "",
+        };
+        let preferred = focus.preview_start(&lines, context_lines, name);
         let mut start = focus::filtered_start(
             r.content.as_deref().unwrap_or_default(),
             lines.len(),

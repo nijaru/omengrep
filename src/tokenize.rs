@@ -39,6 +39,20 @@ fn split_word(word: &str) -> Vec<String> {
     if parts.len() > 1 { parts } else { Vec::new() }
 }
 
+/// Prepare a phrase for whole-name matching in retrieval and previews.
+pub(crate) fn identifier_words(words: &[&str]) -> Option<Vec<String>> {
+    if words.len() < 2
+        || !words
+            .iter()
+            .all(|w| w.len() >= 2 && w.chars().all(char::is_alphanumeric))
+    {
+        return None;
+    }
+    let mut wanted: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
+    wanted.sort_unstable();
+    Some(wanted)
+}
+
 /// Match a complete code identifier against sorted, lowercase query words.
 /// Keep repetitions and short components; neither stemming nor a subset suffices.
 pub(crate) fn matches_identifier(name: &str, sorted_words: &[String]) -> bool {

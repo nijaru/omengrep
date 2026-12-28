@@ -1071,6 +1071,51 @@ fn default_preview_trims_blank_edges_and_shared_indent_without_moving_json() {
 }
 
 #[test]
+fn complete_name_preview_shows_the_declaration_unless_filtered() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    std::fs::write(
+        tmp.path().join("codec.ts"),
+        "export function resizeImage(
+  input: Buffer,
+  format: string,
+  options: ImageResizeOptions,
+): ResizedImage {
+  return encode(input);
+}
+",
+    )
+    .unwrap();
+    let out = og()
+        .args(["-q", "--no-semantic", "image resize", root])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(
+        stdout.contains("codec.ts:1 ") && stdout.contains("export function resizeImage"),
+        "{stdout}"
+    );
+    let out = og()
+        .args([
+            "-q",
+            "--no-semantic",
+            "-C",
+            "1",
+            "-e",
+            "encode",
+            "image resize",
+            root,
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(
+        stdout.contains("codec.ts:6 ") && stdout.contains("return encode"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn text_search_preview_opens_at_the_shown_source_line() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_str().unwrap();

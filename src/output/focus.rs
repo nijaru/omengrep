@@ -1,10 +1,11 @@
 //! Center the preview on the most distinct query terms.
 use std::collections::HashMap;
 
-use crate::tokenize::{extract_terms, query_terms};
+use crate::tokenize::{extract_terms, identifier_words, matches_identifier, query_terms};
 
 pub(crate) struct Focus {
     phrase: Option<String>,
+    identifier: Option<Vec<String>>,
     words: HashMap<String, u64>,
 }
 
@@ -12,6 +13,7 @@ impl Focus {
     pub fn new(query: &str) -> Self {
         let mut focus = Self::from_terms(query_terms(query));
         focus.phrase = Some(query.trim().to_lowercase());
+        focus.identifier = identifier_words(&query.split_whitespace().collect::<Vec<_>>());
         focus
     }
 
@@ -23,15 +25,27 @@ impl Focus {
         }
         Self {
             phrase: None,
+            identifier: None,
             words,
         }
     }
 
-    pub fn preview_start(&self, lines: &[&str], limit: usize) -> usize {
+    pub fn preview_start(&self, lines: &[&str], limit: usize, name: &str) -> usize {
         if lines.len() <= limit || limit == 0 || (self.phrase.is_none() && self.words.is_empty()) {
             return 0;
         }
         let centered = |i: usize| i.saturating_sub(limit / 2).min(lines.len() - limit);
+        // A complete name match points at the declaration, not a denser
+        // cluster of similarly named types in its parameters or body.
+        if let Some(words) = &self.identifier
+            && matches_identifier(name, words)
+            && let Some(i) = lines.iter().position(|line| {
+                line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == name)
+            })
+        {
+            return centered(i);
+        }
         let mut seen = 0;
         let mut repeated = 0;
         let mut masks = Vec::with_capacity(lines.len());
@@ -151,6 +165,18 @@ mod tests {
     }
 
     #[test]
+    fn longer_attribute_names_do_not_hide_the_declaration() {
+        let lines = [
+            "#[resize_image_hook]",
+            "fn resize_image() {",
+            "    run();",
+            "}",
+        ];
+        let focus = Focus::new("image resize");
+        assert_eq!(focus.preview_start(&lines, 1, "resize_image"), 1);
+    }
+
+    #[test]
     fn preview_keeps_the_check_and_its_consequence_together() {
         let lines = [
             "fn valid(input: &str) -> bool {",
@@ -166,9 +192,9 @@ mod tests {
             "}",
         ];
         let focus = Focus::new("why are some tokens invalid");
-        assert_eq!(focus.preview_start(&lines, 3), 6);
+        assert_eq!(focus.preview_start(&lines, 3, "valid"), 6);
         // An exact phrase still wins over a denser neighborhood.
         let literal = Focus::new("some inputs");
-        assert_eq!(literal.preview_start(&lines, 3), 0);
+        assert_eq!(literal.preview_start(&lines, 3, "valid"), 0);
     }
 }

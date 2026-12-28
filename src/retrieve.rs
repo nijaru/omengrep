@@ -412,19 +412,15 @@ fn name_search(
         return Ok(Vec::new());
     }
     let mut names = fts_search(conn, "block_trigram", &fts_quote(trimmed), k, eligible)?;
-    if names.len() == k
-        || words.len() < 2
-        || !words
-            .iter()
-            .all(|w| w.len() >= 2 && w.chars().all(char::is_alphanumeric))
-    {
+    if names.len() == k {
         return Ok(names);
     }
+    let Some(wanted) = crate::tokenize::identifier_words(words) else {
+        return Ok(names);
+    };
 
     // Use the existing stemmed symbol postings to narrow the scan. Verify
     // the unstemmed words before limiting: "settings" is not "set".
-    let mut wanted: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
-    wanted.sort_unstable();
     let terms = crate::tokenize::extract_terms(&wanted.join(" "));
     let expr = format!(
         "symbol : ({})",
