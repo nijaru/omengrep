@@ -75,7 +75,7 @@ Unindexed files and explicit stdin (`-`) use temporary storage. Each input must 
 
 Directory searches skip hidden and ignored files by default. `--hidden` includes hidden entries; `--no-ignore` disables ignore rules. Both use a temporary index with the same first-search size limits and leave the normal cache unchanged. Directory walks still skip binary files, version control metadata and sensitive paths such as `.ssh` and `.env.*`.
 
-`og similar` requires an existing index. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
+`og similar` requires an existing index. If `file#name` matches multiple blocks, use `file:line` to select the intended one. Searching a changed tree refreshes the index first; a failed refresh is reported as an error.
 
 Path, type, glob, exclude, and regex filters apply before the result limit, which is shared across paths. Repeat `-g` to include patterns or prefix a pattern with `!` to exclude it. The last matching pattern wins. Exclude globs match index-relative paths or basenames (use `**` to match across directories). Search queries are always text. Use `og similar` to resolve a block reference; an invalid reference is an error, not a fallback to text search.
 

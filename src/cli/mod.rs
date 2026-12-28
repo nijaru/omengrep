@@ -145,7 +145,7 @@ enum Command {
 
 #[derive(Args)]
 struct Similar {
-    /// Reference block as FILE:LINE (1-based) or FILE#NAME
+    /// FILE:LINE (1-based) or FILE#NAME (unique in file)
     reference: String,
     /// Restrict matches to this file or directory (default: the reference's index)
     path: Option<PathBuf>,

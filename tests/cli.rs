@@ -633,6 +633,46 @@ fn similar_search_by_name_uses_raw_score() {
 }
 
 #[test]
+fn similar_requires_a_line_when_method_names_repeat() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("pages.go"),
+        concat!(
+            "package pages\n",
+            "func (p Page) Limit() int { return p.Size }\n",
+            "\n",
+            "func (c Cursor) Limit() int { return c.Size }\n",
+        ),
+    )
+    .unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "--deterministic", "-q", "."])
+        .assert()
+        .success();
+    let search = |seed: &str| {
+        og().current_dir(tmp.path())
+            .args(["similar", "-q", "--json", "--no-semantic", "-n", "1", seed])
+            .assert()
+    };
+    search("pages.go#Limit").code(2).stdout("").stderr(
+        predicate::str::contains("ambiguous block").and(predicate::str::contains("(:2, :4)")),
+    );
+    std::fs::write(
+        tmp.path().join("views.ts"),
+        "class A { draw() {} } class B { draw() {} }",
+    )
+    .unwrap();
+    search("views.ts#draw")
+        .code(2)
+        .stderr(predicate::str::contains("multiple matches on line 1"));
+    for (seed, other) in [("pages.go:2", 4), ("pages.go:4", 2)] {
+        let out = search(seed).success();
+        let hits: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(hits[0]["line"], other);
+    }
+}
+
+#[test]
 fn similar_excludes_overlapping_source_but_keeps_same_line_siblings() {
     let tmp = TempDir::new().unwrap();
     let source = "function outer() {\n  return [() => harvest('α'), () => harvest('β')];\n}\n";

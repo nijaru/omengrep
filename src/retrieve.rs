@@ -495,12 +495,39 @@ fn resolve_reference(
 ) -> Result<Option<(i64, String, String)>> {
     let read = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
     let row = match reference {
-        BlockRef::Name(name) => conn.query_row(
-            "SELECT id, name, content FROM blocks WHERE file = ?1 AND name = ?2
-             ORDER BY start_line, id LIMIT 1",
-            rusqlite::params![file, name],
-            read,
-        ),
+        BlockRef::Name(name) => {
+            let mut stmt = conn.prepare(
+                "SELECT id, start_line + 1 FROM blocks WHERE file = ?1 AND name = ?2
+                 ORDER BY start_line, id",
+            )?;
+            let matches = stmt
+                .query_map([file, name], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let Some(&(id, line)) = matches.first() else {
+                return Ok(None);
+            };
+            if matches.len() > 1 {
+                let mut lines: Vec<_> = matches.into_iter().map(|(_, n)| n).collect();
+                lines.dedup();
+                if lines.len() == 1 {
+                    anyhow::bail!("ambiguous block {name:?}: multiple matches on line {line}");
+                }
+                // The catalog path is index-relative, not necessarily usable
+                // from the caller's directory. Suggest only the selector.
+                let choices = lines.iter().map(|n| format!(":{n}")).collect::<Vec<_>>();
+                anyhow::bail!(
+                    "ambiguous block {name:?}; use a line reference instead ({})",
+                    choices.join(", ")
+                );
+            }
+            conn.query_row(
+                "SELECT id, name, content FROM blocks WHERE id = ?1",
+                [id],
+                read,
+            )
+        }
         BlockRef::Line(line) => {
             let Ok(zero_based) = i64::try_from(line.get() - 1) else {
                 return Ok(None);

@@ -60,7 +60,7 @@ Find code similar to an indexed block
 Usage: og similar [FLAGS] <REFERENCE> [PATH]
 
 Arguments:
-  <REFERENCE>  Reference block as FILE:LINE (1-based) or FILE#NAME
+  <REFERENCE>  FILE:LINE (1-based) or FILE#NAME (unique in file)
   [PATH]       Restrict matches to this file or directory (default: the
                reference's index)
 
