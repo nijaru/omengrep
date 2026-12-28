@@ -78,7 +78,8 @@ fn normalize(word: String) -> String {
     word
 }
 
-fn words(text: &str) -> Vec<String> {
+/// Lowercase words including whole identifiers and their components, before stemming.
+pub fn words(text: &str) -> Vec<String> {
     split_identifiers(text)
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
@@ -91,6 +92,11 @@ pub(crate) fn extract_terms(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn query_terms(query: &str) -> Vec<String> {
+    query_words(query).into_iter().map(normalize).collect()
+}
+
+/// Unstemmed query words with the same question-word filtering as lexical search.
+pub fn query_words(query: &str) -> Vec<String> {
     let mut terms = words(query);
     // A question word by itself isn't evidence for an unrelated query.
     // Keep literal single terms and identifiers, including "where" and "is".
@@ -104,7 +110,7 @@ pub(crate) fn query_terms(query: &str) -> Vec<String> {
     {
         terms.retain(|t| !STOP.contains(&t.as_str()));
     }
-    terms.into_iter().map(normalize).collect()
+    terms
 }
 
 #[cfg(test)]

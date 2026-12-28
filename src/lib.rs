@@ -13,7 +13,7 @@ pub mod retrieve;
 mod scan;
 mod scope;
 pub mod search;
-mod tokenize;
+pub mod tokenize;
 pub mod types;
 mod vectors;
 
