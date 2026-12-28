@@ -1056,6 +1056,54 @@ fn text_search_preview_opens_at_the_shown_source_line() {
 }
 
 #[test]
+fn filtered_previews_show_the_joint_evidence_in_search_and_similar() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_str().unwrap();
+    let source =
+        "fn choose() {\n    prepare();\n    wait();\n    if ready() {\n        send();\n    }\n}\n";
+    std::fs::write(
+        tmp.path().join("work.rs"),
+        format!("{source}fn other() {{ send(); }}\n"),
+    )
+    .unwrap();
+    og().args(["build", "--deterministic", "-q", root])
+        .assert()
+        .success();
+    let filters = ["--no-semantic", "-C", "2", "-e", "ready", "-e", "send"];
+    for similar in [false, true] {
+        let mut cmd = og();
+        cmd.current_dir(tmp.path());
+        if similar {
+            cmd.arg("similar");
+        }
+        let out = cmd
+            .args(filters)
+            .arg(if similar { "work.rs#other" } else { "choose" })
+            .assert()
+            .success();
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+        assert!(
+            stdout.contains("work.rs:4")
+                && stdout.contains("if ready()")
+                && stdout.contains("send();"),
+            "{stdout}"
+        );
+    }
+    let (_, hits) = run_json(&[
+        "--json",
+        "-e",
+        "ready",
+        "-e",
+        "send",
+        "--no-semantic",
+        "choose",
+        root,
+    ]);
+    assert_eq!(hits[0]["line"], 1);
+    assert_eq!(hits[0]["content"], source.trim_end());
+}
+
+#[test]
 fn highlight_marks_query_terms_in_default_output() {
     let tmp = build_fixture_index();
     let out = og()

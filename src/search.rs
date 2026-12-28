@@ -196,6 +196,11 @@ pub struct Filters {
 }
 
 impl Filters {
+    /// Compiled block constraints, also used to locate preview evidence.
+    pub fn regexes(&self) -> &[Regex] {
+        &self.regexes
+    }
+
     pub fn new(
         types: Option<&str>,
         exclude: &[String],

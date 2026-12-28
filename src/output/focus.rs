@@ -70,9 +70,71 @@ impl Focus {
     }
 }
 
+/// Prefer the window showing the most distinct filters, moving as little
+/// as possible from the query preview. Match against the original block
+/// (not individual lines) to preserve anchors, multiline matches and CRLF.
+pub(super) fn filtered_start(
+    content: &str,
+    lines: usize,
+    limit: usize,
+    preferred: usize,
+    regexes: &[regex::Regex],
+) -> usize {
+    if regexes.is_empty() || limit == 0 || lines <= limit {
+        return preferred;
+    }
+    let newlines: Vec<_> = content.match_indices('\n').map(|(i, _)| i).collect();
+    let line_of = |byte| newlines.partition_point(|&i| i < byte);
+    let mut counts = vec![0usize; lines - limit + 1];
+    for re in regexes {
+        // Each occurrence contributes to every window containing it, but
+        // overlapping ranges of starts count only once per pattern.
+        let mut counted_until = 0;
+        for m in re.find_iter(content).filter(|m| !m.is_empty()) {
+            let start = (line_of(m.end() - 1) + 1)
+                .saturating_sub(limit)
+                .max(counted_until);
+            let end = (line_of(m.start()) + 1).min(counts.len());
+            if start < end {
+                for count in &mut counts[start..end] {
+                    *count += 1;
+                }
+                counted_until = end;
+            }
+        }
+    }
+    (0..counts.len())
+        .max_by_key(|&i| (counts[i], std::cmp::Reverse(i.abs_diff(preferred))))
+        .unwrap_or(preferred)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Focus;
+    use super::{Focus, filtered_start};
+    use regex::Regex;
+
+    #[test]
+    fn filter_windows_count_each_pattern_once_and_preserve_query_ties() {
+        let content = "a a a a\na\nx\nx\na\nb\nx";
+        let filters = [Regex::new("a").unwrap(), Regex::new("b").unwrap()];
+        assert_eq!(filtered_start(content, 7, 3, 0, &filters), 3);
+        assert_eq!(filtered_start(content, 7, 3, 4, &filters), 4);
+        assert_eq!(filtered_start(content, 7, 0, 0, &filters), 0);
+    }
+
+    #[test]
+    fn only_complete_visible_matches_move_the_preview() {
+        let content = "α\r\nβ\r\nγ\r\nδ";
+        let filters = [Regex::new(r"γ\r\nδ$").unwrap()];
+        assert_eq!(filtered_start(content, 4, 2, 0, &filters), 2);
+        assert_eq!(filtered_start(content, 4, 1, 0, &filters), 0);
+        for pattern in ["^δ", "$", "name_only"] {
+            assert_eq!(
+                filtered_start(content, 4, 1, 1, &[Regex::new(pattern).unwrap()]),
+                1
+            );
+        }
+    }
 
     #[test]
     fn preview_keeps_the_check_and_its_consequence_together() {

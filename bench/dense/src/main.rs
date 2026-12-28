@@ -215,5 +215,6 @@ fn main() -> Result<()> {
         3,
         Some(&args.query),
         Some(&args.query),
+        &[],
     )
 }

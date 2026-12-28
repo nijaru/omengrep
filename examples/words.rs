@@ -175,6 +175,7 @@ fn main() -> Result<()> {
             3,
             Some(&args.query),
             None,
+            &[],
         )?;
     }
     Ok(())

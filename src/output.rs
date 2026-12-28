@@ -95,6 +95,7 @@ pub fn print_results(
     context_lines: usize,
     preview_query: Option<&str>,
     highlight_query: Option<&str>,
+    regexes: &[regex::Regex],
 ) -> anyhow::Result<()> {
     if matches!(format, OutputFormat::Json | OutputFormat::NoContent) {
         if matches!(format, OutputFormat::NoContent) {
@@ -138,6 +139,7 @@ pub fn print_results(
             context_lines,
             preview_query,
             highlight_query,
+            regexes,
         )?;
     }
     Ok(())
@@ -149,6 +151,7 @@ fn print_default(
     context_lines: usize,
     preview_query: Option<&str>,
     highlight_query: Option<&str>,
+    regexes: &[regex::Regex],
 ) -> io::Result<()> {
     let color = color_enabled();
     let style = output_style(color);
@@ -169,9 +172,16 @@ fn print_default(
             .into_iter()
             .flat_map(str::lines)
             .collect();
-        let mut start = focus
+        let preferred = focus
             .as_ref()
             .map_or(0, |f| f.preview_start(&lines, context_lines));
+        let mut start = focus::filtered_start(
+            r.content.as_deref().unwrap_or_default(),
+            lines.len(),
+            context_lines,
+            preferred,
+            regexes,
+        );
         let mut preview = &lines[start..lines.len().min(start.saturating_add(context_lines))];
         // The link points to the first source line actually shown.
         if let Some(first) = preview.iter().position(|line| !line.trim().is_empty()) {

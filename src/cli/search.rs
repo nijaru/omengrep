@@ -63,6 +63,7 @@ pub fn run(
         params.context_lines,
         Some(query),
         params.highlight.then_some(query),
+        filters.regexes(),
     )
 }
 
@@ -105,5 +106,6 @@ pub fn run_similar(
         params.context_lines,
         None,
         highlight,
+        filters.regexes(),
     )
 }
