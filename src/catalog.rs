@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 14 indexes JS and TS arrow functions with their bindings.
-pub const SCHEMA_VERSION: i64 = 14;
+/// Version 15 separates Rust docs and keeps outer attributes on declarations.
+pub const SCHEMA_VERSION: i64 = 15;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

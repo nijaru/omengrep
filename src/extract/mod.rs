@@ -97,10 +97,25 @@ impl Extractor {
         let mut blocks = Vec::new();
         let (mut covered, mut covered_line) = (0, 0);
         for (i, &(declaration, node, capture_name)) in captures.iter().enumerate() {
-            let start = declaration.start_byte();
-            let start_line = declaration.start_position().row;
-            if start > covered {
-                text::append_gap(&mut blocks, rel_path, content, covered..start, covered_line);
+            let (head, docs) = if ext == ".rs" {
+                rust_prefix(declaration)
+            } else {
+                (declaration, None)
+            };
+            let start = head.start_byte();
+            let start_line = head.start_position().row;
+            for boundary in docs.into_iter().chain([head]) {
+                if boundary.start_byte() > covered {
+                    text::append_gap(
+                        &mut blocks,
+                        rel_path,
+                        content,
+                        covered..boundary.start_byte(),
+                        covered_line,
+                    );
+                    covered = boundary.start_byte();
+                    covered_line = boundary.start_position().row;
+                }
             }
 
             let semantic_node = decorated_inner_definition(&node).unwrap_or(node);
@@ -157,6 +172,28 @@ impl Extractor {
         );
         Ok(blocks)
     }
+}
+
+/// Rust's outer attributes and doc comments are siblings of the item.
+/// Keep attributes with the declaration, but give docs their own citation
+/// instead of mixing them with an impl header, imports or constants.
+fn rust_prefix(mut head: Node<'_>) -> (Node<'_>, Option<Node<'_>>) {
+    while let Some(attr) = head
+        .prev_named_sibling()
+        .filter(|n| n.kind() == "attribute_item")
+    {
+        head = attr;
+    }
+    let mut docs = None;
+    while let Some(prev) = docs.unwrap_or(head).prev_named_sibling() {
+        if !matches!(prev.kind(), "line_comment" | "block_comment")
+            || prev.child_by_field_name("outer").is_none()
+        {
+            break;
+        }
+        docs = Some(prev);
+    }
+    (head, docs)
 }
 
 /// An arrow has no name of its own. Use its direct binding, keeping the
@@ -451,6 +488,39 @@ mod tests {
             assert_eq!(blocks[2].name, "run");
             assert_eq!(blocks[2].content, "run() { return this.limit; }");
         }
+    }
+
+    #[test]
+    fn rust_docs_and_attributes_keep_separate_source_ranges() {
+        let source = concat!(
+            "//! Module docs.\r\nimpl View {\r\n    const LIMIT: usize = 8;\r\n",
+            "    /// Grow until full.\r\n    /// Then scroll.\r\n",
+            "    #[cfg(feature = \"ui\")]\r\n    #[inline]\r\n    fn grow() {}\r\n",
+            "    /** Restore the view. */\r\n    fn restore() {}\r\n}",
+        );
+        let blocks = Extractor::new().extract("view.rs", source).unwrap();
+        let spans: Vec<_> = blocks
+            .iter()
+            .map(|b| {
+                assert_eq!(
+                    &source[b.start_byte..b.start_byte + b.content.len()],
+                    b.content
+                );
+                (b.name.as_str(), b.start_line, b.end_line)
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("view.rs", 0, 2),
+                ("view.rs", 3, 4),
+                ("grow", 5, 7),
+                ("view.rs", 8, 8),
+                ("restore", 9, 9)
+            ]
+        );
+        assert!(blocks[1].content.starts_with("/// Grow"));
+        assert!(blocks[2].content.starts_with("#[cfg"));
     }
 
     #[test]

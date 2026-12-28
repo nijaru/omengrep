@@ -122,6 +122,27 @@ fn adjacent_comment_keeps_both_citations_and_respects_filters() {
 }
 
 #[test]
+fn rust_method_docs_pair_across_attributes_but_not_the_impl_header() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("view.rs"),
+        "impl View {\n    /// Quasar buffering.\n    #[inline]\n    fn drain() { flush(); }\n}\n",
+    )
+    .unwrap();
+    let hits = run(root, &["quasar", "--no-semantic"], 0);
+    assert_eq!(hits[0]["content"], "/// Quasar buffering.");
+    assert_eq!(hits[1]["name"], "drain");
+    assert_eq!(hits[1]["line"], 3);
+    let filtered = run(
+        root,
+        &["flush", "--no-semantic", "-e", "inline", "-e", "flush"],
+        0,
+    );
+    assert_eq!(filtered[0]["name"], "drain");
+}
+
+#[test]
 fn keyword_mode_matches_spelling_not_domain_associations() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
