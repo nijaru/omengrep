@@ -42,7 +42,7 @@ Flags:
       --no-semantic        Keyword-only search (no embedding model)
   -C, --context <CONTEXT>  Preview lines per result (0 = headers only)
                            (default: 3)
-  -e, --regex <REGEX>      Filter results by regex (applied to content and name)
+  -e, --regex <REGEX>      Require each regex to match the block name or content
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
   -V, --version            Print version
@@ -81,7 +81,7 @@ Flags:
       --no-semantic        Keyword-only search (no embedding model)
   -C, --context <CONTEXT>  Preview lines per result (0 = headers only)
                            (default: 3)
-  -e, --regex <REGEX>      Filter results by regex (applied to content and name)
+  -e, --regex <REGEX>      Require each regex to match the block name or content
       --highlight          Highlight query-related tokens in terminal previews
   -h, --help               Print help
 

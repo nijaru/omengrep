@@ -238,7 +238,7 @@ impl Candidates {
         let only = if matches!(scope, Scope::All) && filters.is_empty() {
             None
         } else {
-            let (sql, args) = scope.select_blocks(filters.regex.is_some());
+            let (sql, args) = scope.select_blocks(!filters.regexes.is_empty());
             let mut ids = HashSet::new();
             let filtered = !filters.is_empty();
             let mut stmt = conn.prepare(&sql)?;
@@ -247,11 +247,16 @@ impl Candidates {
                 if filtered && !filters.matches_file(Path::new(row.get_ref(1)?.as_str()?)) {
                     continue;
                 }
-                if let Some(regex) = &filters.regex
-                    && !regex.is_match(row.get_ref(2)?.as_str()?)
-                    && !regex.is_match(row.get_ref(3)?.as_str()?)
-                {
-                    continue;
+                if !filters.regexes.is_empty() {
+                    let name = row.get_ref(2)?.as_str()?;
+                    let content = row.get_ref(3)?.as_str()?;
+                    if !filters
+                        .regexes
+                        .iter()
+                        .all(|re| re.is_match(name) || re.is_match(content))
+                    {
+                        continue;
+                    }
                 }
                 ids.insert(row.get(0)?);
             }
@@ -511,7 +516,7 @@ mod tests {
                 rusqlite::params![i as i64 + 1, i.to_string(), path, name, content],
             )?;
         }
-        let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, Some("needle"))?;
+        let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, &["needle".into()])?;
         let directory = Scope::Directory(base.to_str().unwrap());
         let candidates = Candidates::new(&conn, &filters, &directory, Some(8))?;
         let ids: Vec<_> = (1..=paths.len() as i64)

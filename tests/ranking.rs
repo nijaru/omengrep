@@ -22,6 +22,40 @@ fn run(root: &std::path::Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn repeated_regexes_require_evidence_in_the_same_block_before_limiting() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("src.rs"),
+        "fn notify() { email(); }\nfn deliver() { notify(); }\nfn deliver_mail() {\n    email();\n    notify();\n}\n",
+    )
+    .unwrap();
+    let hits = run(
+        root,
+        &[
+            "--no-semantic",
+            "-n1",
+            "-e",
+            "^deliver",
+            "--regex",
+            "email",
+            "notify",
+        ],
+        0,
+    );
+    assert_eq!(hits[0]["name"], "deliver_mail");
+    run(
+        root,
+        &["--no-semantic", "-e", "^deliver$", "-e", "email", "notify"],
+        1,
+    );
+    og(root)
+        .args(["-e", "email", "-e", "[", "notify"])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn adjacent_comment_keeps_both_citations_and_respects_filters() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

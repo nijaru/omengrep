@@ -19,7 +19,7 @@ pub struct SearchParams<'a> {
     pub code_only: bool,
     pub no_semantic: bool,
     pub context_lines: usize,
-    pub regex: Option<&'a str>,
+    pub regex: &'a [String],
     pub highlight: bool,
 }
 

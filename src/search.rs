@@ -192,7 +192,7 @@ pub struct Filters {
     excludes: GlobSet,
     globs: Option<Override>,
     code_only: bool,
-    pub(crate) regex: Option<Regex>,
+    pub(crate) regexes: Vec<Regex>,
 }
 
 impl Filters {
@@ -200,7 +200,7 @@ impl Filters {
         types: Option<&str>,
         exclude: &[String],
         code_only: bool,
-        regex: Option<&str>,
+        patterns: &[String],
     ) -> Result<Self> {
         let type_map: &[(&str, &[&str])] = &[
             ("py", &[".py", ".pyi"]),
@@ -245,7 +245,12 @@ impl Filters {
             excludes: excludes.build()?,
             globs: None,
             code_only,
-            regex: regex.map(Regex::new).transpose().context("invalid regex")?,
+            regexes: patterns
+                .iter()
+                .map(|pattern| {
+                    Regex::new(pattern).with_context(|| format!("invalid regex {pattern:?}"))
+                })
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -267,7 +272,7 @@ impl Filters {
             && self.exts.is_empty()
             && self.excludes.is_empty()
             && !self.code_only
-            && self.regex.is_none()
+            && self.regexes.is_empty()
     }
 
     pub(crate) fn matches_file(&self, file: &Path) -> bool {

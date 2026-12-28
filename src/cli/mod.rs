@@ -96,9 +96,9 @@ struct SearchOptions {
     #[usage(short = 'C', long, name = "context", default = "3")]
     context_lines: usize,
 
-    /// Filter results by regex (applied to content and name)
+    /// Require each regex to match the block name or content
     #[usage(short = 'e', long)]
-    regex: Option<String>,
+    regex: Vec<String>,
 
     /// Highlight query-related tokens in terminal previews
     #[usage(long)]
@@ -122,7 +122,7 @@ impl SearchOptions {
             code_only: self.code_only,
             no_semantic: self.no_semantic,
             context_lines: self.context_lines,
-            regex: self.regex.as_deref(),
+            regex: &self.regex,
             highlight: self.highlight,
         }
     }
