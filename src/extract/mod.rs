@@ -79,7 +79,9 @@ impl Extractor {
                     && node.start_byte() < node.end_byte()
                     && !is_decorated_inner_definition(&node)
                 {
-                    captures.push((declaration_span(node), node, kind));
+                    let (span, symbol) =
+                        arrow_binding(node).unwrap_or_else(|| (declaration_span(node), node));
+                    captures.push((span, symbol, kind));
                 }
             }
         }
@@ -157,6 +159,34 @@ impl Extractor {
     }
 }
 
+/// An arrow has no name of its own. Use its direct binding, keeping the
+/// declaration (and export) unless it would swallow sibling declarators.
+fn arrow_binding(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    if node.kind() != "arrow_function" {
+        return None;
+    }
+    let binding = node.parent()?;
+    if binding.child_by_field_name("value")? != node {
+        return None;
+    }
+    let mut span = binding;
+    match binding.kind() {
+        "variable_declarator" => {
+            let statement = binding.parent()?;
+            if matches!(
+                statement.kind(),
+                "lexical_declaration" | "variable_declaration"
+            ) && statement.named_child_count() == 1
+            {
+                span = declaration_span(statement);
+            }
+        }
+        "field_definition" | "public_field_definition" => {}
+        _ => return None,
+    }
+    Some((span, binding))
+}
+
 /// Keep JS/TS wrappers with the definition they describe. A standalone
 /// `register("label", () => { ... });` otherwise leaves the searchable
 /// label in a different passage from the behavior it names.
@@ -222,7 +252,16 @@ fn decorated_block_type(node: &tree_sitter::Node) -> Option<&'static str> {
 
 /// Extract the name identifier from a tree-sitter node.
 fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
-    if let Some(name) = node.child_by_field_name("name")
+    // Unbound callbacks don't define symbols named after their parameters.
+    if node.kind() == "arrow_function" {
+        return "anonymous".to_string();
+    }
+    let field = if node.kind() == "field_definition" {
+        "property"
+    } else {
+        "name"
+    };
+    if let Some(name) = node.child_by_field_name(field)
         && !name.is_missing()
         && let Ok(text) = name.utf8_text(source)
     {
@@ -298,7 +337,7 @@ mod tests {
 
     #[test]
     fn same_line_arrows_have_distinct_byte_range_keys() {
-        let source = "const one = () => 1; const two = () => 2;";
+        let source = "const callbacks = [() => 1, () => 2];";
         let mut extractor = Extractor::new();
         for file in ["same.js", "same.ts"] {
             let blocks = extractor.extract(file, source).unwrap();
@@ -314,6 +353,31 @@ mod tests {
                 assert_eq!((arrow.start_line, arrow.end_line), (0, 0));
                 assert_eq!(arrow.content, expected);
             }
+        }
+    }
+
+    #[test]
+    fn arrows_take_their_binding_not_the_parameter_or_a_sibling() {
+        let source = "export const flatten = items => items.map(item => item.value);\nconst left = x => x, right = y => y;\nclass Box { resize = n => n * 2; }";
+        let mut extractor = Extractor::new();
+        for file in ["list.js", "list.ts", "list.tsx"] {
+            let blocks = extractor.extract(file, source).unwrap();
+            let functions: Vec<_> = blocks
+                .iter()
+                .filter(|b| b.block_type == "function")
+                .map(|b| (b.name.as_str(), b.content.as_str()))
+                .collect();
+            assert_eq!(
+                functions,
+                [
+                    ("flatten", source.lines().next().unwrap()),
+                    ("anonymous", "item => item.value"),
+                    ("left", "left = x => x"),
+                    ("right", "right = y => y"),
+                    ("resize", "resize = n => n * 2"),
+                ],
+                "{file}"
+            );
         }
     }
 

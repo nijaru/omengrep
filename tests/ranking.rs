@@ -56,6 +56,35 @@ fn repeated_regexes_require_evidence_in_the_same_block_before_limiting() {
 }
 
 #[test]
+fn typed_arrow_is_a_complete_definition_and_similarity_seed() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let declaration = "export const normalizeLine =\n  (text: string): string => text.trim();";
+    fs::write(root.join("lines.ts"), format!(
+        "const sample = normalizeLine(input);\n{declaration}\nfunction clean(text: string) {{ return text.trim(); }}\n"
+    )).unwrap();
+
+    let hits = run(root, &["--no-semantic", "-n1", "normalizeLine"], 0);
+    assert_eq!(hits[0]["name"], "normalizeLine");
+    assert_eq!(hits[0]["content"], declaration);
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["end_line"], 3);
+
+    let similar = run(
+        root,
+        &[
+            "similar",
+            "--no-semantic",
+            "-e",
+            "trim",
+            "lines.ts#normalizeLine",
+        ],
+        0,
+    );
+    assert_eq!(similar[0]["name"], "clean");
+}
+
+#[test]
 fn adjacent_comment_keeps_both_citations_and_respects_filters() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 13 stores the indexed byte range for similarity exclusion.
-pub const SCHEMA_VERSION: i64 = 13;
+/// Version 14 indexes JS and TS arrow functions with their bindings.
+pub const SCHEMA_VERSION: i64 = 14;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
