@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 /// A code block extracted from a source file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
-    /// Extraction key, unique within the index.
-    pub id: String,
+    /// Byte offset of the indexed content in the original file.
+    pub start_byte: usize,
     /// Relative file path from index root.
     pub file: String,
     /// Block type (function, class, method, text, section, etc.)

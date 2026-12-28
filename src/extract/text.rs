@@ -243,7 +243,7 @@ fn append_passages(
         if !passage.trim().is_empty() {
             blocks.push(Block {
                 // Several passages can start on the same physical line.
-                id: format!("{file}:byte:{offset}"),
+                start_byte: offset,
                 file: file.to_string(),
                 block_type: kind.to_string(),
                 name: name.to_string(),
@@ -267,7 +267,11 @@ mod tests {
         let source = format!("\n{}\n", "→".repeat(MAX_PASSAGE_BYTES));
         let passages = fallback_passages("data", &source);
         assert!(passages.len() > 1);
-        assert!(passages.windows(2).all(|pair| pair[0].id != pair[1].id));
+        assert!(
+            passages
+                .windows(2)
+                .all(|pair| pair[0].start_byte < pair[1].start_byte)
+        );
         assert!(passages.iter().all(|passage| {
             passage.content.len() <= MAX_PASSAGE_BYTES
                 && passage.end_line == 1
@@ -315,7 +319,7 @@ mod tests {
         assert_eq!(blocks[0].content, prefix);
         assert_eq!(blocks[1].content, example);
         assert_eq!(blocks[1].name, "Guide");
-        assert_eq!(blocks[1].id, format!("guide.md:byte:{}", prefix.len()));
+        assert_eq!(blocks[1].start_byte, prefix.len());
         assert_eq!((blocks[1].start_line, blocks[1].end_line), (4, 10));
         assert_eq!(blocks[2].start_line, 11);
     }

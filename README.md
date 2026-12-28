@@ -119,7 +119,7 @@ Tree-sitter finds functions, classes, and other definitions. Passages cover text
 
 A bare query that matches a function, method, or class name exactly (including case) returns that definition first. Other results combine channel ranks with reciprocal rank fusion. Equal scores favor name matches, then semantic matches, then keyword matches, preserving rank within each channel. The embedding model sees the original query, not a list of guessed synonyms. `--no-semantic` uses only the two lexical channels.
 
-`og similar` uses the reference block's stored vector and shared keywords. It excludes the reference itself.
+`og similar` uses the reference block's stored vector and shared keywords. It excludes the reference and any enclosing or nested blocks that overlap its source. Other blocks on the same line can still match.
 
 Everything runs locally on CPU; no server, no daemon.
 

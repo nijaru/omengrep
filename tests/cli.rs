@@ -633,6 +633,31 @@ fn similar_search_by_name_uses_raw_score() {
 }
 
 #[test]
+fn similar_excludes_overlapping_source_but_keeps_same_line_siblings() {
+    let tmp = TempDir::new().unwrap();
+    let source = "function outer() {\n  return [() => harvest('α'), () => harvest('β')];\n}\n";
+    std::fs::write(tmp.path().join("fruit.ts"), source).unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "--deterministic", "-q", "."])
+        .assert()
+        .success();
+
+    for mode in [vec![], vec!["--no-semantic"]] {
+        let search = |seed: &str| {
+            og().current_dir(tmp.path())
+                .args(["similar", "-q", "--json", "-e", "harvest", "-n", "1"])
+                .args(&mode)
+                .args([seed, "fruit.ts"])
+                .assert()
+        };
+        let out = search("fruit.ts:2").success();
+        let hits: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(hits[0]["content"], "() => harvest('β')");
+        search("fruit.ts#outer").code(1).stdout("[]\n");
+    }
+}
+
+#[test]
 fn similar_search_distinguishes_no_matches_from_invalid_references() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(

@@ -227,11 +227,11 @@ pub(crate) fn similar_filtered(
 }
 
 /// One eligibility set for all channels. The common all-files query
-/// doesn't need a catalog pass; a similar-code query excludes its seed
-/// by rowid (several different blocks can share a start line).
+/// doesn't need a catalog pass. Similarity excludes the seed's source
+/// range, including nested captures, before either channel takes its limit.
 struct Candidates {
     only: Option<HashSet<i64>>,
-    except: Option<i64>,
+    except: Vec<i64>,
 }
 
 impl Candidates {
@@ -239,7 +239,7 @@ impl Candidates {
         conn: &Connection,
         filters: &Filters,
         scope: &Scope<'_>,
-        except: Option<i64>,
+        seed: Option<i64>,
     ) -> Result<Self> {
         let only = if matches!(scope, Scope::All) && filters.is_empty() {
             None
@@ -268,6 +268,19 @@ impl Candidates {
             }
             Some(ids)
         };
+        let except = if let Some(id) = seed {
+            // Use indexed byte ranges, not lines or full AST spans: sibling
+            // arrows may share a line, and a class header omits its methods.
+            let mut stmt = conn.prepare_cached(
+                "SELECT b.id FROM blocks AS s JOIN blocks AS b ON b.file = s.file
+                 WHERE s.id = ?1 AND b.start_byte < s.end_byte AND b.end_byte > s.start_byte
+                 ORDER BY b.id",
+            )?;
+            stmt.query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Self { only, except })
     }
 
@@ -285,7 +298,7 @@ impl Candidates {
     }
 
     fn unrestricted(&self) -> bool {
-        self.only.is_none() && self.except.is_none()
+        self.only.is_none() && self.except.is_empty()
     }
 
     fn is_empty(&self) -> bool {
@@ -293,7 +306,8 @@ impl Candidates {
     }
 
     fn contains(&self, id: i64) -> bool {
-        self.except != Some(id) && self.only.as_ref().is_none_or(|ids| ids.contains(&id))
+        self.except.binary_search(&id).is_err()
+            && self.only.as_ref().is_none_or(|ids| ids.contains(&id))
     }
 }
 
@@ -393,7 +407,7 @@ fn fts_search(
         let ids: Vec<_> = ids
             .iter()
             .copied()
-            .filter(|id| Some(*id) != eligible.except)
+            .filter(|id| eligible.contains(*id))
             .collect();
         let sql = format!(
             "SELECT rowid, bm25({table}) AS score FROM {table}
@@ -518,8 +532,8 @@ mod tests {
             let path = path.to_str().unwrap();
             conn.execute("INSERT INTO files VALUES (?1, 0, 0, 0, '')", [path])?;
             conn.execute(
-                "INSERT INTO blocks VALUES (?1, ?2, ?3, 'function', ?4, 0, 0, ?5, 1)",
-                rusqlite::params![i as i64 + 1, i.to_string(), path, name, content],
+                "INSERT INTO blocks VALUES (?1, 0, 1, ?2, 'function', ?3, 0, 0, ?4, 1)",
+                rusqlite::params![i as i64 + 1, path, name, content],
             )?;
         }
         let filters = Filters::new(Some("rs"), &["skip.rs".into()], false, &["needle".into()])?;
@@ -553,7 +567,7 @@ mod tests {
             3,
             &Candidates {
                 only: None,
-                except: None,
+                except: vec![],
             },
         )?;
         assert_eq!(all.iter().map(|hit| hit.0).collect::<Vec<_>>(), [1, 2, 3]);
@@ -564,7 +578,7 @@ mod tests {
             1,
             &Candidates {
                 only: Some(HashSet::from([2, 3, 4])),
-                except: Some(2),
+                except: vec![2],
             },
         )?;
         assert_eq!(scoped, all[2..]);
@@ -573,7 +587,7 @@ mod tests {
         // not consume the limit, even when it outranks every eligible row.
         let broad = Candidates {
             only: Some((2..=80).filter(|&id| id != 3).collect()),
-            except: None,
+            except: vec![],
         };
         conn.execute("INSERT INTO terms(rowid, text) VALUES (5, 'needle')", [])?;
         let complete = fts_search(
@@ -583,7 +597,7 @@ mod tests {
             4,
             &Candidates {
                 only: None,
-                except: None,
+                except: vec![],
             },
         )?;
         let hits = fts_search(&conn, "terms", "needle", 2, &broad)?;

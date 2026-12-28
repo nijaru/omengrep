@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 12 omits Markdown table markup from document embeddings.
-pub const SCHEMA_VERSION: i64 = 12;
+/// Version 13 stores the indexed byte range for similarity exclusion.
+pub const SCHEMA_VERSION: i64 = 13;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
@@ -30,7 +30,7 @@ pub fn open_readonly(path: &Path) -> Result<Connection> {
     // SQLite database must not pass the generation's health check.
     for sql in [
         "SELECT path, size, mtime, ctime, hash FROM files LIMIT 0",
-        "SELECT id, file, block_type, name, start_line, end_line, content, vector_pending FROM blocks LIMIT 0",
+        "SELECT id, file, block_type, name, start_byte, end_byte, start_line, end_line, content, vector_pending FROM blocks LIMIT 0",
         "SELECT rowid FROM block_fts WHERE block_fts MATCH 'check' LIMIT 0",
         "SELECT rowid FROM block_trigram WHERE block_trigram MATCH 'check' LIMIT 0",
     ] {
@@ -53,7 +53,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
 
         CREATE TABLE IF NOT EXISTS blocks (
             id INTEGER PRIMARY KEY,         -- row id, stable within generation
-            block_key TEXT NOT NULL UNIQUE, -- extraction key, not the vector rowid
+            start_byte INTEGER NOT NULL,
+            end_byte INTEGER NOT NULL,      -- exclusive; headers stop before members
             file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
             block_type TEXT NOT NULL,
             name TEXT NOT NULL,
@@ -63,7 +64,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             vector_pending INTEGER NOT NULL DEFAULT 1 CHECK(vector_pending IN (0, 1))
         );
 
-        CREATE INDEX IF NOT EXISTS idx_blocks_file ON blocks(file);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_blocks_file ON blocks(file, start_byte, end_byte);
         CREATE INDEX IF NOT EXISTS idx_pending_vectors ON blocks(id) WHERE vector_pending = 1;
 
         -- FTS5 with identifier splitting: search terms channel.
@@ -186,10 +187,11 @@ pub(crate) fn insert_file(
         let searchable = crate::tokenize::extract_terms(&block.content).join(" ");
         let symbol = crate::tokenize::extract_terms(&block.name).join(" ");
         tx.execute(
-            "INSERT INTO blocks(block_key, file, block_type, name, start_line, end_line, content)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO blocks(start_byte, end_byte, file, block_type, name, start_line, end_line, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                block.id,
+                block.start_byte as i64,
+                (block.start_byte + block.content.len()) as i64,
                 block.file,
                 block.block_type,
                 block.name,

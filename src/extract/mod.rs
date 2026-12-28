@@ -133,7 +133,7 @@ impl Extractor {
             };
             let node_text = &content[start..end];
             blocks.push(Block {
-                id: format!("{rel_path}:ast:{start}:{}", declaration.end_byte()),
+                start_byte: start,
                 file: rel_path.to_string(),
                 block_type: kind.to_string(),
                 name: extract_name(&semantic_node, content_bytes),
@@ -309,8 +309,7 @@ mod tests {
             assert_eq!(arrows.len(), 2);
             for (arrow, expected) in arrows.into_iter().zip(["() => 1", "() => 2"]) {
                 let start = source.find(expected).unwrap();
-                let end = start + expected.len();
-                assert_eq!(arrow.id, format!("{file}:ast:{start}:{end}"));
+                assert_eq!(arrow.start_byte, start);
                 assert_eq!(arrow.name, "anonymous");
                 assert_eq!((arrow.start_line, arrow.end_line), (0, 0));
                 assert_eq!(arrow.content, expected);
@@ -328,7 +327,7 @@ mod tests {
             let blocks = extractor.extract(file, &source).unwrap();
             assert_eq!(blocks.len(), 3);
             assert_eq!(blocks[0].content, first);
-            assert_eq!(blocks[0].id, format!("{file}:ast:0:{}", first.len()));
+            assert_eq!(blocks[0].start_byte, 0);
             assert_eq!(blocks[0].name, "anonymous");
             assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 4));
             assert_eq!(blocks[1].content, "() => cancel()");
