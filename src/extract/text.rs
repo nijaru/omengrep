@@ -53,8 +53,8 @@ pub(super) fn append_gap(
         source,
         start..start + trimmed.len(),
         line,
-        filename(file),
-        "file",
+        (filename(file), "file"),
+        &[],
     );
 }
 
@@ -66,8 +66,8 @@ fn plain_passages(file: &str, source: &str, kind: &str) -> Vec<Block> {
         source,
         0..source.len(),
         0,
-        filename(file),
-        kind,
+        (filename(file), kind),
+        &[],
     );
     blocks
 }
@@ -81,10 +81,13 @@ fn filename(file: &str) -> &str {
 
 fn markdown_passages(file: &str, source: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut append_section = |bytes, line, title: Option<&str>| {
-        let (name, kind) = title.map_or((filename(file), "text"), |name| (name, "section"));
-        append_passages(&mut blocks, file, source, bytes, line, name, kind);
+    let mut examples = Vec::new();
+    let mut append_section = |bytes, line, title: Option<&str>, examples: &[Range<usize>]| {
+        let label = title.map_or((filename(file), "text"), |name| (name, "section"));
+        append_passages(&mut blocks, file, source, bytes, line, label, examples);
     };
+    let mut paragraph = None;
+    let mut after_blank = true;
     let (mut section_byte, mut section_line, mut title) = (0, 0, None);
     let mut fence = None;
     let mut offset = 0;
@@ -97,10 +100,22 @@ fn markdown_passages(file: &str, source: &str) -> Vec<Block> {
         }
         if let Some((marker, width, tail)) = fence_marker(markup) {
             match fence {
-                None if marker == b'~' || !tail.contains('`') => fence = Some((marker, width)),
-                Some((open, min_width))
+                None if marker == b'~' || !tail.contains('`') => {
+                    fence = Some((marker, width, start))
+                }
+                Some((open, min_width, opening))
                     if marker == open && width >= min_width && tail.trim().is_empty() =>
                 {
+                    // Keep a complete example with its lead-in when possible.
+                    // Oversized fences still use ordinary bounded passages.
+                    if offset - opening <= MAX_PASSAGE_BYTES {
+                        let from = paragraph
+                            .filter(|&p| offset - p <= MAX_PASSAGE_BYTES)
+                            .unwrap_or(opening);
+                        examples.push(from..offset);
+                    }
+                    paragraph = None;
+                    after_blank = true;
                     fence = None;
                 }
                 _ => {}
@@ -108,11 +123,21 @@ fn markdown_passages(file: &str, source: &str) -> Vec<Block> {
         } else if fence.is_none()
             && let Some(heading) = markdown_heading(markup)
         {
-            append_section(section_byte..start, section_line, title);
+            append_section(section_byte..start, section_line, title, &examples);
+            examples.clear();
+            paragraph = None;
+            after_blank = true;
             (section_byte, section_line, title) = (start, line, Some(heading));
+        } else if fence.is_none() {
+            if markup.trim().is_empty() {
+                after_blank = true;
+            } else if after_blank {
+                paragraph = Some(start);
+                after_blank = false;
+            }
         }
     }
-    append_section(section_byte..source.len(), section_line, title);
+    append_section(section_byte..source.len(), section_line, title, &examples);
     blocks
 }
 
@@ -140,8 +165,8 @@ fn append_passages(
     source: &str,
     bytes: Range<usize>,
     mut line: usize,
-    name: &str,
-    kind: &str,
+    (name, kind): (&str, &str),
+    examples: &[Range<usize>],
 ) {
     let mut offset = bytes.start;
     let mut remaining = &source[bytes];
@@ -159,6 +184,16 @@ fn append_passages(
                 .rmatch_indices(char::is_whitespace)
                 .next()
                 .map_or(cap, |(i, separator)| i + separator.len())
+        };
+        // Ranges are ordered and disjoint. Back up only when the normal
+        // cut would divide an example that fits in the next passage.
+        let cut = offset + end;
+        let next = examples.partition_point(|example| example.end <= cut);
+        let end = match examples.get(next) {
+            Some(example) if offset < example.start && example.start < cut => {
+                example.start - offset
+            }
+            _ => end,
         };
         let (passage, rest) = remaining.split_at(end);
         let newlines = passage.bytes().filter(|&ch| ch == b'\n').count();
@@ -201,6 +236,45 @@ mod tests {
                 .map(|block| block.content.as_str())
                 .collect::<String>(),
             &source[1..]
+        );
+    }
+
+    #[test]
+    fn markdown_moves_the_lead_in_and_complete_example_to_the_next_passage() {
+        let prefix = format!(
+            "# Guide\r\n\r\n{}\r\n\r\n",
+            "x".repeat(MAX_PASSAGE_BYTES - 65)
+        );
+        let example =
+            "Cancel nested work:\r\n\r\n````md\r\n```\r\n# Not a heading\r\n```\r\n````\r\n";
+        let source = format!("{prefix}{example}## Next\r\n");
+        let blocks = extract_text_blocks("guide.md", &source);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].content, prefix);
+        assert_eq!(blocks[1].content, example);
+        assert_eq!(blocks[1].name, "Guide");
+        assert_eq!(blocks[1].id, format!("guide.md:byte:{}", prefix.len()));
+        assert_eq!((blocks[1].start_line, blocks[1].end_line), (4, 10));
+        assert_eq!(blocks[2].start_line, 11);
+    }
+
+    #[test]
+    fn markdown_keeps_fitting_fences_even_with_oversized_prose_or_code() {
+        let long = "界".repeat(MAX_PASSAGE_BYTES);
+        let small = "~~~sh\necho hello\n~~~\n";
+        let source = format!("{long}\n{small}~~~\n{long}\n~~~\n{small}");
+        let blocks = extract_text_blocks("guide.mdx", &source);
+        assert!(blocks.iter().all(|b| b.content.len() <= MAX_PASSAGE_BYTES));
+        assert_eq!(
+            blocks.iter().filter(|b| b.content.contains(small)).count(),
+            2
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|b| b.content.as_str())
+                .collect::<String>(),
+            source
         );
     }
 
