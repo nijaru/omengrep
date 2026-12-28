@@ -235,7 +235,7 @@ fn arrow_binding(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
                 span = declaration_span(statement);
             }
         }
-        "field_definition" | "public_field_definition" => {}
+        "field_definition" | "public_field_definition" | "pair" => {}
         _ => return None,
     }
     Some((span, binding))
@@ -309,6 +309,24 @@ fn extract_name(node: &tree_sitter::Node, source: &[u8]) -> String {
     // Unbound callbacks don't define symbols named after their parameters.
     if node.kind() == "arrow_function" {
         return String::new();
+    }
+    // An object property's key belongs to the function, but a computed
+    // key is an expression, not a declaration of the variable it reads.
+    if node.kind() == "pair" {
+        let Some(key) = node.child_by_field_name("key") else {
+            return String::new();
+        };
+        let name = match key.kind() {
+            "property_identifier" => Some(key),
+            "string" if key.named_child_count() == 1 && !key.has_error() => {
+                key.named_child(0).filter(|n| n.kind() == "string_fragment")
+            }
+            _ => None,
+        };
+        return name
+            .and_then(|n| n.utf8_text(source).ok())
+            .unwrap_or_default()
+            .to_string();
     }
     let field = if node.kind() == "field_definition" {
         "property"
@@ -432,6 +450,38 @@ mod tests {
                 ],
                 "{file}"
             );
+        }
+    }
+
+    #[test]
+    fn object_arrows_keep_their_own_keys_and_nested_callbacks() {
+        let source = "const actions = {\n  sendMail: items => items.map(x => x.id),\n  'log-out': () => clear(),\n  [dynamic]: value => value,\n};";
+        let mut extractor = Extractor::new();
+        for file in ["actions.js", "actions.ts", "actions.tsx"] {
+            let blocks = extractor.extract(file, source).unwrap();
+            let functions: Vec<_> = blocks
+                .iter()
+                .filter(|b| b.block_type == "function")
+                .map(|b| (b.name.as_str(), b.content.as_str(), b.start_line))
+                .collect();
+            assert_eq!(
+                functions,
+                [
+                    ("sendMail", "sendMail: items => items.map(x => x.id)", 1),
+                    ("", "x => x.id", 1),
+                    ("log-out", "'log-out': () => clear()", 2),
+                    ("", "[dynamic]: value => value", 3),
+                ],
+                "{file}"
+            );
+            assert!(
+                !blocks
+                    .iter()
+                    .any(|b| b.block_type == "file" && b.content.contains("sendMail"))
+            );
+            for block in blocks {
+                assert!(source[block.start_byte..].starts_with(&block.content));
+            }
         }
     }
 

@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 17 separates attached JSDoc from preceding code.
-pub const SCHEMA_VERSION: i64 = 17;
+/// Version 18 keeps object property keys with their arrow functions.
+pub const SCHEMA_VERSION: i64 = 18;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =
