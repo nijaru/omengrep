@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 9 keeps JS/TS export prefixes with their declarations.
-pub const SCHEMA_VERSION: i64 = 9;
+/// Version 10 keeps standalone JS/TS callback labels with their bodies.
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

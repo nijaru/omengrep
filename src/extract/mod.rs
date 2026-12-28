@@ -79,7 +79,7 @@ impl Extractor {
                     && node.start_byte() < node.end_byte()
                     && !is_decorated_inner_definition(&node)
                 {
-                    captures.push((node, kind));
+                    captures.push((declaration_span(node), node, kind));
                 }
             }
         }
@@ -89,18 +89,12 @@ impl Extractor {
         }
 
         // Visit parents before children and deduplicate repeated query matches.
-        captures.sort_by_key(|(node, _)| (node.start_byte(), Reverse(node.end_byte())));
-        captures.dedup_by_key(|(node, _)| (node.start_byte(), node.end_byte()));
+        captures.sort_by_key(|(span, ..)| (span.start_byte(), Reverse(span.end_byte())));
+        captures.dedup_by_key(|(span, ..)| (span.start_byte(), span.end_byte()));
 
         let mut blocks = Vec::new();
         let (mut covered, mut covered_line) = (0, 0);
-        for (i, &(node, capture_name)) in captures.iter().enumerate() {
-            // JS/TS grammars wrap exported declarations. Keep the prefix
-            // with the symbol instead of indexing "export" as a passage.
-            let declaration = node
-                .parent()
-                .filter(|parent| parent.kind() == "export_statement")
-                .unwrap_or(node);
+        for (i, &(declaration, node, capture_name)) in captures.iter().enumerate() {
             let start = declaration.start_byte();
             let start_line = declaration.start_position().row;
             if start > covered {
@@ -124,9 +118,9 @@ impl Extractor {
                     let header_end = body.start_byte() + brace;
                     let rest = &captures[i + 1..];
                     let first_in_body =
-                        rest.partition_point(|(next, _)| next.start_byte() < header_end);
+                        rest.partition_point(|(next, ..)| next.start_byte() < header_end);
                     rest.get(first_in_body)
-                        .filter(|(next, _)| next.end_byte() <= body.end_byte())
+                        .filter(|(next, ..)| next.end_byte() <= body.end_byte())
                         .map(|_| content[start..header_end].trim_end())
                 });
             let (end, end_row) = if let Some(header) = header {
@@ -135,11 +129,11 @@ impl Extractor {
                     start_line + header.bytes().filter(|&ch| ch == b'\n').count(),
                 )
             } else {
-                (node.end_byte(), node.end_position().row)
+                (declaration.end_byte(), declaration.end_position().row)
             };
             let node_text = &content[start..end];
             blocks.push(Block {
-                id: format!("{rel_path}:ast:{start}:{}", node.end_byte()),
+                id: format!("{rel_path}:ast:{start}:{}", declaration.end_byte()),
                 file: rel_path.to_string(),
                 block_type: kind.to_string(),
                 name: extract_name(&semantic_node, content_bytes),
@@ -161,6 +155,32 @@ impl Extractor {
         );
         Ok(blocks)
     }
+}
+
+/// Keep JS/TS wrappers with the definition they describe. A standalone
+/// `register("label", () => { ... });` otherwise leaves the searchable
+/// label in a different passage from the behavior it names.
+fn declaration_span(node: Node<'_>) -> Node<'_> {
+    let Some(parent) = node.parent() else {
+        return node;
+    };
+    if parent.kind() == "export_statement" {
+        return parent;
+    }
+    if node.kind() == "arrow_function"
+        && parent.kind() == "arguments"
+        && parent.named_child_count() == 2
+        && parent
+            .named_child(0)
+            .is_some_and(|arg| arg.kind() == "string")
+        && let Some(call) = parent.parent()
+        && call.kind() == "call_expression"
+        && let Some(statement) = call.parent()
+        && statement.kind() == "expression_statement"
+    {
+        return statement;
+    }
+    node
 }
 
 const CONTAINER_TYPES: &[&str] = &[
@@ -296,6 +316,37 @@ mod tests {
                 assert_eq!(arrow.content, expected);
             }
         }
+    }
+
+    #[test]
+    fn labeled_callback_statements_keep_the_label_body_and_nested_arrow() {
+        let first = "bus.on(\n  'shutdown', async () => {\n    jobs.map(() => cancel());\n  }\n);";
+        let second = "check(\"empty\", () => verify());";
+        let source = format!("{first} {second}");
+        let mut extractor = Extractor::new();
+        for file in ["events.js", "events.ts", "events.tsx"] {
+            let blocks = extractor.extract(file, &source).unwrap();
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[0].content, first);
+            assert_eq!(blocks[0].id, format!("{file}:ast:0:{}", first.len()));
+            assert_eq!(blocks[0].name, "anonymous");
+            assert_eq!((blocks[0].start_line, blocks[0].end_line), (0, 4));
+            assert_eq!(blocks[1].content, "() => cancel()");
+            assert_eq!(blocks[2].content, second);
+            assert_eq!(blocks[2].start_line, 4);
+        }
+    }
+
+    #[test]
+    fn multiple_callbacks_do_not_claim_the_same_statement() {
+        let source = "register('ready', () => start(), () => stop());";
+        let blocks = Extractor::new().extract("events.ts", source).unwrap();
+        let callbacks: Vec<_> = blocks
+            .iter()
+            .filter(|b| b.block_type == "function")
+            .map(|b| b.content.as_str())
+            .collect();
+        assert_eq!(callbacks, ["() => start()", "() => stop()"]);
     }
 
     #[test]
