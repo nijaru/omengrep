@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 11 keeps bounded Markdown examples intact across passage cuts.
-pub const SCHEMA_VERSION: i64 = 11;
+/// Version 12 omits Markdown table markup from document embeddings.
+pub const SCHEMA_VERSION: i64 = 12;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

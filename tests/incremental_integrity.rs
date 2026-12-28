@@ -281,6 +281,31 @@ fn rebuild_only_embeds_changed_sources() {
 }
 
 #[test]
+fn table_formatting_edits_refresh_source_without_reencoding_cells() {
+    let dir = Fixture(tempfile::tempdir().unwrap());
+    let root = dir.0.path();
+    let path = root.join("guide.md");
+    let mut model = CountingEmbedder::default();
+    let original = "# Guide\n| Key | Default |\n|---|---|\n| `timeout` | 30 |\n";
+    write(&path, original);
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 1);
+
+    let edited = original.replace("`timeout`", "   timeout   ");
+    write(&path, &edited);
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 1);
+    let snapshot = Index::open(root).unwrap();
+    let hits = retrieve::search(&snapshot, "timeout", 1, false).unwrap();
+    assert_eq!(hits[0].content.as_deref(), Some(edited.as_str()));
+    assert_eq!((hits[0].line, hits[0].end_line), (1, 4));
+
+    write(&path, &edited.replace("30", "120"));
+    index::build(root, &model, true).unwrap();
+    assert_eq!(*model.calls.get_mut(), 2);
+}
+
+#[test]
 fn edited_file_reuses_ready_inputs_across_row_moves_and_duplicates() {
     let dir = Fixture(tempfile::tempdir().unwrap());
     let root = dir.0.path();

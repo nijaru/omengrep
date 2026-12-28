@@ -150,6 +150,49 @@ fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
     (width >= 3).then(|| (marker, width, &line[width..]))
 }
 
+/// Keep the cell values in order without pooling repeated table markup.
+/// Only the document encoder sees this projection, never FTS or previews.
+pub(crate) fn append_section_text(text: &mut String, content: &str) {
+    // A passage may include an example of a table rather than a table.
+    if content
+        .lines()
+        .any(|line| fence_marker(line.trim_start()).is_some())
+    {
+        text.push_str(content);
+        return;
+    }
+    for raw in content.split_inclusive('\n') {
+        let line = raw.trim();
+        if !line.starts_with('|') || !line.ends_with('|') || line.ends_with("\\|") || line == "|" {
+            text.push_str(raw);
+            continue;
+        }
+        if line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+            && line.contains("---")
+        {
+            continue;
+        }
+        let mut start = 1;
+        let row_start = text.len();
+        for (end, _) in line.match_indices('|').skip(1) {
+            if line[..end].ends_with('\\') {
+                continue;
+            }
+            let cell = line[start..end].trim().trim_matches('`');
+            start = end + 1;
+            if !cell.is_empty() {
+                if text.len() != row_start {
+                    text.push(' ');
+                }
+                text.push_str(cell);
+            }
+        }
+        text.push('\n');
+    }
+}
+
 fn markdown_heading(line: &str) -> Option<&str> {
     let level = line.bytes().take_while(|&ch| ch == b'#').count();
     if !(1..=6).contains(&level) {
@@ -237,6 +280,25 @@ mod tests {
                 .collect::<String>(),
             &source[1..]
         );
+    }
+
+    #[test]
+    fn table_embeddings_preserve_escaped_pipes_and_leave_examples_alone() {
+        use crate::types::block_text;
+
+        let row = "| `color` | `red\\|blue` | - |\r\n";
+        let source =
+            format!("# Options\r\n| Name | Value | Default |\r\n|:---|---:|---|\r\n{row}{row}");
+        assert_eq!(
+            block_text("section", "Options", &source),
+            "section Options\n# Options\r\nName Value Default\ncolor red\\|blue -\ncolor red\\|blue -\n"
+        );
+        let example = format!("```markdown\n{source}```\n");
+        assert_eq!(
+            block_text("section", "Example", &example),
+            format!("section Example\n{example}")
+        );
+        assert_eq!(block_text("file", "data", row), format!("file data\n{row}"));
     }
 
     #[test]

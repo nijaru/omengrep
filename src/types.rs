@@ -24,7 +24,12 @@ pub struct Block {
 
 /// Document representation shared by full builds and incremental backfills.
 pub(crate) fn block_text(kind: &str, name: &str, content: &str) -> String {
-    format!("{kind} {name}\n{content}")
+    if kind != "section" || !content.contains('|') {
+        return format!("{kind} {name}\n{content}");
+    }
+    let mut text = format!("{kind} {name}\n");
+    crate::extract::text::append_section_text(&mut text, content);
+    text
 }
 
 /// A search result returned to the user.
