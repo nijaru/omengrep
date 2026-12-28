@@ -10,8 +10,8 @@ use crate::scan::Fingerprint;
 use crate::types::Block;
 
 /// Version of indexed data, including extraction, catalog and vector layout.
-/// Version 16 reserves indexed names for source symbols and headings.
-pub const SCHEMA_VERSION: i64 = 16;
+/// Version 17 separates attached JSDoc from preceding code.
+pub const SCHEMA_VERSION: i64 = 17;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

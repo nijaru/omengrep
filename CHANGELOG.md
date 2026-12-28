@@ -14,7 +14,7 @@ git diff | og "migration" -
 
 ### Upgrading
 
-- Indexes now live in the user cache. Existing `.og/` directories are ignored and left untouched. Search again or run `og build PATH` to create a schema 16 index. If you have an older cached index, run `og build PATH` once at its root to rebuild it. Use `og status` to see its location or `OG_CACHE_DIR` to choose another cache directory.
+- Indexes now live in the user cache. Existing `.og/` directories are ignored and left untouched. Search again or run `og build PATH` to create a schema 17 index. If you have an older cached index, run `og build PATH` once at its root to rebuild it. Use `og status` to see its location or `OG_CACHE_DIR` to choose another cache directory.
 - Removed `og outline` and `og context`. Both words now work as ordinary queries.
 - Default previews show up to three lines, with shared indentation removed and shorter paths for nearby files. Use `-C 5` for longer previews or `-C 0` for headers only. Text links point to the first line shown; JSON keeps the full block and original line range.
 
@@ -24,7 +24,7 @@ git diff | og "migration" -
 - Only source names and headings count as block names. Unnamed results have an empty JSON `name`; use `file:line` to reference them. Filenames still provide ranking context.
 - Repeat `-e` to require multiple patterns in the same block, even on different lines. Previews show as many matching patterns together as will fit.
 - `og similar` skips results that overlap the reference and highlights shared terms. If a name is ambiguous, use `file:line` instead.
-- JavaScript and TypeScript results keep exports, arrow bindings and labeled callbacks with their code. Rust results keep attributes with declarations and separate their documentation from preceding code.
+- JavaScript and TypeScript results keep exports, arrow bindings and labeled callbacks with their code. JSDoc immediately above a declaration is searchable separately from preceding imports and constants. Rust results keep attributes with declarations and separate their documentation from preceding code.
 - Markdown results keep examples with their introductions when they fit. Semantic search uses table values without repeated formatting.
 - Previews favor specific settings over repeated labels when matches tie.
 - Repeat `-g` to include or exclude paths. `--hidden` and `--no-ignore` search temporary indexes without changing the normal cache.

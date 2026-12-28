@@ -97,10 +97,12 @@ impl Extractor {
         let mut blocks = Vec::new();
         let (mut covered, mut covered_line) = (0, 0);
         for (i, &(declaration, node, capture_name)) in captures.iter().enumerate() {
-            let (head, docs) = if ext == ".rs" {
-                rust_prefix(declaration)
-            } else {
-                (declaration, None)
+            let (head, docs) = match ext.as_str() {
+                ".rs" => rust_prefix(declaration),
+                ".js" | ".jsx" | ".mjs" | ".ts" | ".tsx" => {
+                    (declaration, attached_jsdoc(declaration, content))
+                }
+                _ => (declaration, None),
             };
             let start = head.start_byte();
             let start_line = head.start_position().row;
@@ -172,6 +174,21 @@ impl Extractor {
         );
         Ok(blocks)
     }
+}
+
+/// Give the declaration's JSDoc its own citation, apart from imports or
+/// constants. A trailing comment on the previous statement isn't a prefix.
+fn attached_jsdoc<'tree>(declaration: Node<'tree>, content: &str) -> Option<Node<'tree>> {
+    let doc = declaration.prev_named_sibling()?;
+    let line_start = doc.start_byte() - doc.start_position().column;
+    (doc.kind() == "comment"
+        && doc.end_position().row + 1 == declaration.start_position().row
+        && content[doc.byte_range()].starts_with("/**")
+        && content[line_start..doc.start_byte()].trim().is_empty()
+        && content[doc.end_byte()..declaration.start_byte()]
+            .trim()
+            .is_empty())
+    .then_some(doc)
 }
 
 /// Rust's outer attributes and doc comments are siblings of the item.
@@ -487,6 +504,20 @@ mod tests {
             assert_eq!((blocks[1].start_line, blocks[1].end_line), (1, 1));
             assert_eq!(blocks[2].name, "run");
             assert_eq!(blocks[2].content, "run() { return this.limit; }");
+        }
+    }
+
+    #[test]
+    fn jsdoc_must_be_a_standalone_prefix() {
+        for prefix in [
+            "const x = 1; /** trailing */\n",
+            "const x = 1;\n/** detached */\n\n",
+            "const x = 1;\n/* ordinary */\n",
+        ] {
+            let source = format!("{prefix}export function run() {{}}");
+            let blocks = Extractor::new().extract("task.js", &source).unwrap();
+            assert_eq!(blocks.len(), 2, "{prefix}");
+            assert_eq!(blocks[0].content, prefix.trim_end());
         }
     }
 

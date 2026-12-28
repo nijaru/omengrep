@@ -50,7 +50,7 @@ pub(super) fn pair_documentation(
         let id = conn
             .query_row(
                 "SELECT id FROM blocks WHERE file=?1 AND start_line=?2
-             AND block_type IN ('function','method','class') AND name!='anonymous'
+             AND block_type IN ('function','method','class') AND name!=''
              ORDER BY id LIMIT 1",
                 rusqlite::params![doc.file, doc.end_line as i64],
                 |r| r.get(0),

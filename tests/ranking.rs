@@ -122,6 +122,30 @@ fn adjacent_comment_keeps_both_citations_and_respects_filters() {
 }
 
 #[test]
+fn jsdoc_pairs_with_named_exports_without_imports_or_unbound_callbacks() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for ext in ["js", "ts", "tsx"] {
+        let path = root.join(format!("codec.{ext}"));
+        let prefix = "import { encode } from './codec';\r\n\r\n/** Quasar buffering. */\r\n";
+        fs::write(
+            &path,
+            format!("{prefix}export function anonymous() {{ encode(); }}"),
+        )
+        .unwrap();
+        let hits = run(root, &["quasar", "--no-semantic"], 0);
+        assert_eq!(hits[0]["content"], "/** Quasar buffering. */");
+        assert_eq!(hits[0]["line"], 3);
+        assert_eq!(hits[1]["name"], "anonymous");
+        assert_eq!(hits[1]["line"], 4);
+        fs::write(&path, format!("{prefix}() => encode();")).unwrap();
+        let hits = run(root, &["quasar", "--no-semantic"], 0);
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn rust_method_docs_pair_across_attributes_but_not_the_impl_header() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
