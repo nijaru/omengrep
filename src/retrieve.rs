@@ -4,7 +4,7 @@
 //! Channel details:
 //! - bm25: `block_fts` OR-matches identifier-split terms so a partial
 //!   term match still contributes a keyword signal.
-//! - trigram: `block_trigram` MATCH for substring identifier hits.
+//! - names: literal substrings and complete split identifiers.
 //! - vector: exact cosine scan. Semantic queries require a
 //!   complete vector store in the pinned model's space.
 
@@ -125,7 +125,7 @@ pub(crate) fn search_with_signal(
     }
     phrases.sort_unstable();
     phrases.dedup();
-    let names = trigram_search(conn, query, pool, &eligible)?;
+    let names = name_search(conn, query, &words, pool, &eligible)?;
     let terms = bm25_search(conn, &phrases, pool, &eligible)?;
     let lexical_ids: HashSet<_> = names.iter().chain(&terms).map(|&(id, _)| id).collect();
     let lexical_matched = !definitions.is_empty() || !lexical_ids.is_empty();
@@ -135,7 +135,7 @@ pub(crate) fn search_with_signal(
         Vec::new()
     };
     let exact_ids: HashSet<_> = definitions.iter().map(|&(id, _)| id).collect();
-    // On equal evidence, prefer a literal name match, then a semantic
+    // On equal evidence, prefer a name match, then a semantic
     // neighbor over a hit that may match only one word of the query.
     let mut fused = fuse(&[names, vectors, terms], k);
     fused.retain(|(id, _)| !exact_ids.contains(id));
@@ -397,10 +397,13 @@ fn bm25_search(
     fts_search(conn, "block_fts", &expr, k, eligible)
 }
 
-/// Trigram substring channel over block names.
-fn trigram_search(
+/// A phrase can spell a whole identifier in another order: "image resize"
+/// names resizeImage, but not ImageResizeWorker. Literal name hits come
+/// first, and each block gets at most one vote from this channel.
+fn name_search(
     conn: &Connection,
     query: &str,
+    words: &[&str],
     k: usize,
     eligible: &Candidates,
 ) -> Result<Channel> {
@@ -408,7 +411,51 @@ fn trigram_search(
     if trimmed.len() < 3 {
         return Ok(Vec::new());
     }
-    fts_search(conn, "block_trigram", &fts_quote(trimmed), k, eligible)
+    let mut names = fts_search(conn, "block_trigram", &fts_quote(trimmed), k, eligible)?;
+    if names.len() == k
+        || words.len() < 2
+        || !words
+            .iter()
+            .all(|w| w.len() >= 2 && w.chars().all(char::is_alphanumeric))
+    {
+        return Ok(names);
+    }
+
+    // Use the existing stemmed symbol postings to narrow the scan. Verify
+    // the unstemmed words before limiting: "settings" is not "set".
+    let mut wanted: Vec<_> = words.iter().map(|s| s.to_lowercase()).collect();
+    wanted.sort_unstable();
+    let terms = crate::tokenize::extract_terms(&wanted.join(" "));
+    let expr = format!(
+        "symbol : ({})",
+        terms
+            .iter()
+            .map(|s| fts_quote(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let sql = format!(
+        "SELECT b.id, b.name, bm25(block_fts) AS score
+         FROM block_fts JOIN blocks b ON b.id = block_fts.rowid
+         WHERE block_fts MATCH ?1 {} AND b.block_type IN ('function', 'class', 'method')
+         ORDER BY score, block_fts.support, b.id",
+        eligible.fts_bounds("block_fts")
+    );
+    let literal: HashSet<_> = names.iter().map(|&(id, _)| id).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([expr])?;
+    while names.len() < k
+        && let Some(row) = rows.next()?
+    {
+        let id = row.get(0)?;
+        if eligible.contains(id)
+            && !literal.contains(&id)
+            && crate::tokenize::matches_identifier(row.get_ref(1)?.as_str()?, &wanted)
+        {
+            names.push((id, row.get(2)?));
+        }
+    }
+    Ok(names)
 }
 
 fn fts_search(

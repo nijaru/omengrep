@@ -32,19 +32,33 @@ fn split_word(word: &str) -> Vec<String> {
 
     let parts: Vec<String> = expanded
         .split(['_', ' '])
-        .filter(|s| s.len() >= 2)
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_lowercase())
         .collect();
 
     if parts.len() > 1 { parts } else { Vec::new() }
 }
 
+/// Match a complete code identifier against sorted, lowercase query words.
+/// Keep repetitions and short components; neither stemming nor a subset suffices.
+pub(crate) fn matches_identifier(name: &str, sorted_words: &[String]) -> bool {
+    let mut parts = split_word(name);
+    parts.sort_unstable();
+    !parts.is_empty() && parts == sorted_words
+}
+
 fn identifier_parts(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     IDENT_RE
         .find_iter(text)
         .filter(|m| m.len() >= 4)
-        .map(|m| split_word(m.as_str()))
-        .filter(|parts| !parts.is_empty())
+        .map(|m| {
+            let mut parts = split_word(m.as_str());
+            // Single letters are too noisy for the term index, but must
+            // still distinguish complete names such as resizeImageX.
+            parts.retain(|s| s.len() >= 2);
+            parts
+        })
+        .filter(|parts| parts.len() > 1)
 }
 
 /// Apply the same normalization in the catalog, queries and source
@@ -124,6 +138,26 @@ pub(crate) fn lexical_phrases(query: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_names_preserve_word_forms_and_multiplicity() {
+        let words = ["image".to_string(), "resize".to_string()];
+        for name in ["resizeImage", "ImageResize", "resize_image"] {
+            assert!(matches_identifier(name, &words));
+        }
+        for name in [
+            "ResizedImage",
+            "resizeImageX",
+            "resizeImageWorker",
+            "imageResizeImage",
+        ] {
+            assert!(!matches_identifier(name, &words));
+        }
+        assert!(!matches_identifier(
+            "set_terminal",
+            &["settings".into(), "terminal".into()]
+        ));
+    }
 
     #[test]
     fn phrases_respect_stop_word_and_identifier_boundaries() {

@@ -233,6 +233,34 @@ fn live_code_outranks_fixture_copies_before_limiting() {
 }
 
 #[test]
+fn whole_identifier_words_find_definitions_before_repeated_mentions() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("imports.ts"),
+        "import { ImageResizeOptions, ImageResizeWorker, ImageResizeTask } from './image-resize';\n").unwrap();
+    fs::write(
+        root.join("worker.ts"),
+        "export function resizeImageInWorker() { return resizeImage(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("codec.ts"),
+        "export function resizeImage(bytes: Buffer) { return encode(bytes); }\n",
+    )
+    .unwrap();
+    for query in ["image resize", "Resize Image"] {
+        let hits = run(root, &[query, "--no-semantic", "-n", "1"], 0);
+        assert_eq!(hits[0]["name"], "resizeImage");
+    }
+    let hits = run(
+        root,
+        &["image resize", "--no-semantic", "-e", "Worker", "-n", "1"],
+        0,
+    );
+    assert_ne!(hits[0]["name"], "resizeImage");
+}
+
+#[test]
 fn adjacent_words_find_compact_names_without_a_dictionary() {
     let tmp = tempdir().unwrap();
     fs::write(tmp.path().join("service.rs"), "fn moonbeam() {}").unwrap();

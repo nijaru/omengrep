@@ -115,7 +115,7 @@ Tree-sitter finds functions, classes, and other definitions. Passages cover text
 
 1. **Embeddings** — static Model2Vec vectors ([potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2), 256-d), stored as fp16 rows in a memory-mapped sidecar and searched with an exact parallel scan.
 2. **BM25** — SQLite FTS5 searches the source and symbol name. It splits identifiers, matches English word forms, and looks for adjacent words together and separately. Filename matches help rank blocks but aren't enough on their own. Common question words drop out of keyword search when more specific words remain.
-3. **Trigram** — substring matching over block names.
+3. **Names** — trigram search matches substrings in names. A phrase can also match all the words of a code identifier in any order: `image resize` matches `resizeImage` and `image_resize`. Longer names like `ImageResizeWorker` can still match through keyword or semantic search.
 
 A bare query that matches a function, method, or class name exactly (including case) returns that definition first. Other results combine channel ranks with reciprocal rank fusion. Equal scores favor name matches, then semantic matches, then keyword matches, preserving rank within each channel. The embedding model sees the original query, not a list of guessed synonyms. `--no-semantic` uses only the two lexical channels.
 
