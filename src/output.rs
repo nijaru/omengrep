@@ -1,7 +1,7 @@
 mod focus;
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -172,6 +172,7 @@ fn print_default(
     let dim = style(Style::new().dimmed());
     let bold = style(Style::new().bold());
 
+    let mut shown = HashMap::new();
     for (i, r) in results.iter().enumerate() {
         let lines: Vec<_> = r
             .content
@@ -196,6 +197,14 @@ fn print_default(
         }
         while preview.last().is_some_and(|line| line.trim().is_empty()) {
             preview = &preview[..preview.len() - 1];
+        }
+        // Nested blocks can focus on the same source. Keep the higher-ranked
+        // preview, but don't collapse distinct siblings starting on one line.
+        if !preview.is_empty() {
+            let key = (&r.file, r.line + start, preview.to_vec());
+            if *shown.entry(key).or_insert(r.line) != r.line {
+                continue;
+            }
         }
         if i > 0 && context_lines > 0 {
             writeln!(out)?;

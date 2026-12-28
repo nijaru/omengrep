@@ -1154,6 +1154,50 @@ fn similar_preview_centers_on_shared_logic_without_moving_the_block() {
 }
 
 #[test]
+fn nested_matches_share_a_preview_but_keep_their_block_locations() {
+    let tmp = TempDir::new().unwrap();
+    let source = "function outer() {\n  function inner() {\n    dispatchResume();\n  }\n}\n";
+    std::fs::write(
+        tmp.path().join("callbacks.ts"),
+        format!("{source}function seed() {{ dispatchResume(); }}\nfunction unrelated() {{}}\n"),
+    )
+    .unwrap();
+    og().current_dir(tmp.path())
+        .args(["build", "--no-semantic", "-q", "."])
+        .assert()
+        .success();
+    for similar in [false, true] {
+        let search = |args: &[&str]| {
+            let mut cmd = og();
+            if similar {
+                cmd.arg("similar");
+            }
+            cmd.current_dir(tmp.path())
+                .args(["--no-semantic", "-q", "-e", "dispatchResume"])
+                .args(args)
+                .arg(if similar {
+                    "callbacks.ts#seed"
+                } else {
+                    "dispatchResume"
+                })
+                .assert()
+                .success()
+        };
+        search(&["-C", "1"]).stdout(predicate::str::contains("callbacks.ts:3").count(1));
+        search(&["-C", "0"]).stdout(
+            predicate::str::contains("callbacks.ts:1")
+                .and(predicate::str::contains("callbacks.ts:2")),
+        );
+        let out = search(&["--json"]);
+        let hits: Vec<serde_json::Value> =
+            serde_json::from_slice(&out.get_output().stdout).unwrap();
+        for line in [1, 2] {
+            assert!(hits.iter().any(|hit| hit["line"] == line));
+        }
+    }
+}
+
+#[test]
 fn filtered_previews_show_the_joint_evidence_in_search_and_similar() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_str().unwrap();
