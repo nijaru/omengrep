@@ -109,10 +109,10 @@ pub(crate) fn search_with_signal(
     if definitions.len() == k {
         return Ok((hydrate(conn, definitions)?, true));
     }
-    let keywords = crate::tokenize::query_terms(query);
-    let mut phrases: Vec<_> = keywords.iter().map(|t| fts_quote(t)).collect();
-    // Adjacent terms earn BM25 evidence in the same index, not a separate vote.
-    phrases.extend(keywords.windows(2).map(|pair| fts_quote(&pair.join(" "))));
+    let mut phrases: Vec<_> = crate::tokenize::lexical_phrases(query)
+        .iter()
+        .map(|term| fts_quote(term))
+        .collect();
     // Search both spellings of word pairs without a compound dictionary.
     let words: Vec<_> = query.split_whitespace().collect();
     for pair in words.windows(2) {

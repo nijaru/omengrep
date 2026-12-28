@@ -47,21 +47,21 @@ fn split_word(word: &str) -> Vec<String> {
 ///
 /// The original text is preserved — split terms are appended at the end.
 pub fn split_identifiers(text: &str) -> String {
-    let mut extra: Vec<String> = Vec::new();
-
-    for mat in IDENT_RE.find_iter(text) {
-        let word = mat.as_str();
-        if word.len() < 4 {
-            continue;
-        }
-        extra.extend(split_word(word));
-    }
+    let extra: Vec<_> = identifier_parts(text).flatten().collect();
 
     if extra.is_empty() {
         return text.to_string();
     }
 
     format!("{text} {}", extra.join(" "))
+}
+
+fn identifier_parts(text: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+    IDENT_RE
+        .find_iter(text)
+        .filter(|m| m.len() >= 4)
+        .map(|m| split_word(m.as_str()))
+        .filter(|parts| !parts.is_empty())
 }
 
 /// Apply the same normalization in the catalog, queries and source
@@ -80,11 +80,15 @@ fn normalize(word: String) -> String {
 
 /// Lowercase words including whole identifiers and their components, before stemming.
 pub fn words(text: &str) -> Vec<String> {
-    split_identifiers(text)
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
+    literal_words(text)
+        .chain(identifier_parts(text).flatten())
+        .collect()
+}
+
+fn literal_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
-        .collect()
 }
 
 pub(crate) fn extract_terms(text: &str) -> Vec<String> {
@@ -97,7 +101,19 @@ pub(crate) fn query_terms(query: &str) -> Vec<String> {
 
 /// Unstemmed query words with the same question-word filtering as lexical search.
 pub fn query_words(query: &str) -> Vec<String> {
-    let mut terms = words(query);
+    let (groups, keep) = query_groups(query);
+    groups
+        .into_iter()
+        .flatten()
+        .filter(|word| keep(word))
+        .collect()
+}
+
+/// The literal query and each expanded identifier are independent sequences.
+fn query_groups(query: &str) -> (Vec<Vec<String>>, impl Fn(&str) -> bool) {
+    let groups: Vec<_> = std::iter::once(literal_words(query).collect())
+        .chain(identifier_parts(query))
+        .collect();
     // A question word by itself isn't evidence for an unrelated query.
     // Keep literal single terms and identifiers, including "where" and "is".
     const STOP: &[&str] = &[
@@ -105,17 +121,50 @@ pub fn query_words(query: &str) -> Vec<String> {
         "is", "of", "in", "for", "and", "or", "to", "as", "on", "it", "at", "by", "with", "i",
         "my", "our", "we", "can", "could", "would", "should", "who", "there",
     ];
-    if query.split_whitespace().nth(1).is_some()
-        && terms.iter().any(|t| !STOP.contains(&t.as_str()))
-    {
-        terms.retain(|t| !STOP.contains(&t.as_str()));
+    let filter = query.split_whitespace().nth(1).is_some()
+        && groups.iter().flatten().any(|t| !STOP.contains(&t.as_str()));
+    (groups, move |t| !filter || !STOP.contains(&t))
+}
+
+/// Credit adjacent keywords without joining across filtered words:
+/// "images to the model" should not boost "image models".
+pub(crate) fn lexical_phrases(query: &str) -> Vec<String> {
+    let (groups, keep) = query_groups(query);
+    let mut phrases = Vec::new();
+    for group in groups {
+        let tokens: Vec<_> = group
+            .into_iter()
+            .map(|word| keep(&word).then(|| normalize(word)))
+            .collect();
+        phrases.extend(
+            tokens
+                .windows(2)
+                .filter_map(|pair| Some(format!("{} {}", pair[0].as_ref()?, pair[1].as_ref()?))),
+        );
+        phrases.extend(tokens.into_iter().flatten());
     }
-    terms
+    phrases
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phrases_respect_stop_word_and_identifier_boundaries() {
+        assert_eq!(
+            lexical_phrases("send images to the model"),
+            ["send imag", "send", "imag", "model"]
+        );
+        let phrases = lexical_phrases("readFile and writeLog");
+        let pairs: Vec<_> = phrases
+            .iter()
+            .filter(|p| p.contains(' '))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(pairs, ["read file", "write log"]);
+        assert_eq!(lexical_phrases("where is"), ["where is", "where", "is"]);
+    }
 
     #[test]
     fn camel_case() {
