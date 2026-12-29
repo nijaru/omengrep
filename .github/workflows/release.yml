@@ -292,6 +292,11 @@ jobs:
               r'(url "[^"]*og-aarch64-apple-darwin\.tar\.gz"\n\s+sha256 )"[^"]+"',
               lambda match: f'{match.group(1)}"{mac_arm64_sha}"',
           )
+          # Migrate the 0.0.4 tap test from a help tagline to an offline search.
+          content = content.replace(
+              'assert_match "Semantic code search", shell_output("#{bin}/og --help")',
+              'assert_match "packaged_probe", pipe_output("#{bin}/og --no-semantic -q packaged_probe -", "fn packaged_probe() {}", 0)',
+          )
           formula.write_text(content)
           PY
 
