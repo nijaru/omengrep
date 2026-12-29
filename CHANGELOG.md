@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## [0.0.5] - 2026-12-26
+## [0.0.5] - 2026-12-29
 
 Search several paths at once, search a single file without indexing its parent, or pipe text to `og` with `-`.
 
